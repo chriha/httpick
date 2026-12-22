@@ -1,0 +1,18 @@
+[package]
+name = "httpick"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "A terminal interface for the .http files in your repository"
+license = "MIT"
+repository = "https://github.com/chriha/httpick"
+readme = "README.md"
+keywords = ["http", "rest", "tui", "terminal", "api"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["/.github", "/docs"]
+
+[dependencies]
+# Must match VERSION in scripts/fetch-opentui.sh: the crate links that release's native library.
+opentui = { version = "=0.9.19", features = ["tree-sitter"] }
+saphyr-parser = "0.4"
+tree-sitter-json = "0.24"

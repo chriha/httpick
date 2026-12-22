@@ -1,0 +1,20 @@
+### Show what was sent
+GET {{domain}}/anything/{{item_id}}?page=1
+Accept: application/json
+
+### Create something
+POST {{domain}}/anything
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{
+    "id": "{{$uuid}}",
+    "name": "{{name}}"
+}
+
+### Take a while
+# @timeout 10
+GET {{domain}}/delay/2
+
+### Not found
+GET {{domain}}/status/404

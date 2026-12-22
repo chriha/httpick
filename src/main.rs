@@ -1,0 +1,81 @@
+mod env;
+mod http;
+mod send;
+mod theme;
+mod ui;
+mod viewer;
+mod watch;
+
+use opentui::prelude::*;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const HELP: &str = "\
+Browse, send, and edit the requests in a project's .http files.
+
+Usage:
+  httpick [folder]        Open the requests in a folder, or in the current repository
+  httpick init [folder]   Create httpick.env.yaml and its example, and have Git ignore the former.
+                          Takes over existing http-client.env.json files.
+
+Options:
+  -h, --help              Show this help
+  -V, --version           Show the version";
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("httpick: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.iter().any(|argument| argument == "-h" || argument == "--help") {
+        println!("{HELP}");
+        return Ok(());
+    }
+    if arguments.iter().any(|argument| argument == "-V" || argument == "--version") {
+        println!("httpick {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if let Some(unknown) = arguments.iter().find(|argument| argument.starts_with('-')) {
+        return Err(format!("unknown option {unknown}. Try httpick --help"));
+    }
+    let init = arguments.first().is_some_and(|argument| argument == "init");
+    if init {
+        arguments.remove(0);
+    }
+    let root = match &arguments[..] {
+        [] => watch::repository(&std::env::current_dir().map_err(|error| error.to_string())?),
+        [folder] => PathBuf::from(folder).canonicalize().map_err(|error| format!("{folder}: {error}"))?,
+        _ => return Err("expected one folder. Try httpick --help".into()),
+    };
+    if !root.is_dir() {
+        return Err(format!("{} is not a folder", root.display()));
+    }
+    if init {
+        let files = watch::find(&root, &|name| env::JETBRAINS.contains(&name));
+        for line in env::init(&root, &files)? {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    open(root).map_err(|error| error.to_string())
+}
+
+fn open(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    // Later rules win, and the grammar's own query ends up coloring keys as strings.
+    let query = format!("{}\n(pair key: (_) @string.special.key)", tree_sitter_json::HIGHLIGHTS_QUERY);
+    opentui::syntax::register("json", opentui::syntax::Grammar::new(tree_sitter_json::LANGUAGE, query))?;
+    let store = env::Store::open(&root)?;
+    let project = watch::load(&root);
+    let app = App::new(AppOptions::default().with_themes(theme::DARK, theme::LIGHT).with_title("httpick"))?;
+    let _ui = ui::Ui::build(&app, root.clone(), project, store);
+    watch::start(root, app.proxy());
+    app.run()?;
+    Ok(())
+}

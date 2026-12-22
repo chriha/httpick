@@ -1,0 +1,1671 @@
+//! The whole interface: requests on the left; the selected request, its response, or the editor on the right.
+
+use crate::env::{Found, Source, Store};
+use crate::http::Request;
+use crate::send::{self, Filled, PHASES, Response};
+use crate::theme::{method_color, status_color};
+use crate::viewer::{Outcome, Viewer};
+use crate::watch::Project;
+use opentui::input::KeyEventKind;
+use opentui::prelude::*;
+use opentui::syntax::{SyntaxTheme, highlight};
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const SIDEBAR_WIDTH: u32 = 44;
+/// Below this many columns only one pane shows at a time.
+const NARROW: u16 = 90;
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Request bodies past this size show without syntax colors.
+const HIGHLIGHT_BYTES: usize = 50_000;
+
+const KEYS: &[(&str, &str)] = &[
+    ("enter", "Send the selected request"),
+    ("s", "Set variables for this request"),
+    ("E", "Switch environment"),
+    ("i", "Edit in Vim, at the cursor"),
+    ("tab", "Next view, 1 to 4 pick one"),
+    ("esc", "Cancel, clear, or go back to the requests"),
+    ("c", "Copy the request as cURL"),
+    ("z", "Hide or show the requests"),
+    ("q", "Quit"),
+    ("", ""),
+    ("In the requests", ""),
+    ("j k g G", "Move"),
+    ("J K", "Next or previous file"),
+    ("/", "Filter by name, method, URL, or file"),
+    ("y", "Copy the response body"),
+    ("", ""),
+    ("In a view", ""),
+    ("h j k l w b e", "Move. Also 0 ^ $ g G ctrl+d ctrl+u"),
+    ("/ n N", "Search, next, previous"),
+    ("v V", "Select characters or lines"),
+    ("y Y", "Copy the selection or line, or everything"),
+];
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tab {
+    Body,
+    Headers,
+    Request,
+    Timing,
+}
+
+const TABS: [(Tab, &str); 4] =
+    [(Tab::Body, "Body"), (Tab::Headers, "Headers"), (Tab::Request, "Request"), (Tab::Timing, "Timing")];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Pane {
+    List,
+    Content,
+}
+
+/// A response with its body as text, laid out off the UI thread.
+type Shown = Arc<(Response, Option<String>)>;
+
+#[derive(Clone, Default)]
+enum Run {
+    #[default]
+    Unsent,
+    Sending {
+        since: Instant,
+        cancel: Arc<AtomicBool>,
+    },
+    Done(Shown),
+    Failed(String),
+}
+
+/// What a sending thread reports.
+struct Finished {
+    id: u64,
+    /// Tells this run from an earlier, canceled one.
+    cancel: Arc<AtomicBool>,
+    result: Result<Shown, String>,
+}
+
+/// A request in the list. It keeps its id, and so its response, when its file changes.
+struct Entry {
+    id: u64,
+    request: Request,
+    run: RefCell<Run>,
+}
+
+struct Row {
+    id: u64,
+    /// The file heading above, for the first request of a file.
+    heading: Option<Text>,
+    view: View,
+    marker: Text,
+    status: Text,
+}
+
+enum Overlay {
+    /// Shows something, or handles its own keys.
+    Plain(View),
+    Variables(View, Vec<Field>, AfterSaving),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AfterSaving {
+    Stay,
+    Send,
+}
+
+struct Field {
+    name: String,
+    input: Input,
+}
+
+struct Strip {
+    phases: Option<[f64; 6]>,
+    theme: Theme,
+}
+
+impl Component for Strip {
+    fn paint(&self, painter: &mut Painter<'_>) {
+        let width = painter.width();
+        painter.text(0, 0, &"━".repeat(width as usize), Style::new().fg(self.theme.border));
+        let Some(phases) = self.phases else { return };
+        let mut x = 0;
+        for (cells, color) in phase_cells(phases, width).into_iter().zip(phase_colors(&self.theme)) {
+            painter.text(x, 0, &"━".repeat(cells as usize), Style::new().fg(color));
+            x += cells as i32;
+        }
+    }
+}
+
+/// Gray steps for the overhead, the accent for the time the server took.
+fn phase_colors(theme: &Theme) -> [Color; 6] {
+    [theme.muted, theme.thumb, theme.muted, theme.thumb, theme.accent, theme.foreground]
+}
+
+/// Splits `width` cells between the phases. Every phase that took time gets at least one cell.
+fn phase_cells(phases: [f64; 6], width: u32) -> [u32; 6] {
+    let total = phases.iter().sum::<f64>().max(0.001);
+    let mut cells = phases.map(|ms| if ms <= 0.0 { 0 } else { ((ms / total * f64::from(width)) as u32).max(1) });
+    let largest = (0..6).max_by_key(|&i| cells[i]).unwrap_or(0);
+    let others = cells.iter().sum::<u32>() - cells[largest];
+    cells[largest] = width.saturating_sub(others);
+    cells
+}
+
+pub struct Ui {
+    app: App,
+    theme: Theme,
+    syntax: SyntaxTheme,
+    root: PathBuf,
+
+    project: RefCell<Project>,
+    store: RefCell<Store>,
+    entries: RefCell<Vec<Rc<Entry>>>,
+    next_id: Cell<u64>,
+    rows: RefCell<Vec<Row>>,
+    selected: Cell<Option<u64>>,
+    /// The request as the Request tab shows it, line by line, to find the cursor's place in the file.
+    filled: RefCell<Vec<Filled>>,
+    tab: Cell<Tab>,
+    pane: Cell<Pane>,
+    zoomed: Cell<bool>,
+    editing: Cell<bool>,
+    /// The selected row must scroll into view once it has a position.
+    reveal: Cell<bool>,
+    overlay: RefCell<Option<Overlay>>,
+    toast: Cell<Option<TimerId>>,
+    spinner: RefCell<Option<AnimationTick>>,
+    frame: Cell<usize>,
+
+    sidebar: View,
+    filter: Input,
+    list: ScrollBox,
+    main: View,
+    title: Text,
+    location: Text,
+    url: Text,
+    status: Text,
+    strip: Custom<Strip>,
+    tabs: Vec<Text>,
+    viewer: Viewer,
+    search_row: View,
+    search: Input,
+    search_count: Text,
+    editor: View,
+    environment_name: Text,
+    hints: Text,
+    notice: Text,
+    notice_width: Cell<usize>,
+}
+
+impl Ui {
+    pub fn build(app: &App, root: PathBuf, project: Project, store: Store) -> Rc<Self> {
+        let theme = app.theme();
+        let text = |content: &str| Text::new(app, content).wrap(WrapMode::None).truncate(true);
+        let tabs: Vec<Text> = TABS.iter().map(|(_, name)| text(name)).collect();
+        let input = |hint| {
+            Input::new(app)
+                .placeholder(hint)
+                .placeholder_color(theme.muted)
+                .bind("ctrl+v", EditorAction::Paste)
+                .grow(1.0)
+        };
+        let syntax = SyntaxTheme::from_theme(&theme).style("string.special.key", Style::new().fg(theme.focus));
+        let ui = Rc::new(Self {
+            app: app.clone(),
+            theme,
+            root,
+            project: RefCell::default(),
+            store: RefCell::new(store),
+            entries: RefCell::default(),
+            next_id: Cell::new(0),
+            rows: RefCell::default(),
+            selected: Cell::new(None),
+            filled: RefCell::default(),
+            tab: Cell::new(Tab::Body),
+            pane: Cell::new(Pane::List),
+            zoomed: Cell::new(false),
+            editing: Cell::new(false),
+            reveal: Cell::new(false),
+            overlay: RefCell::default(),
+            toast: Cell::new(None),
+            spinner: RefCell::default(),
+            frame: Cell::new(0),
+            sidebar: View::new(app).bg(theme.surface),
+            filter: input("Filter requests"),
+            list: ScrollBox::new(app).grow(1.0),
+            main: View::new(app).padding_x(2).grow(1.0),
+            title: text("").grow(1.0),
+            location: text("").fg(theme.muted),
+            url: Text::new(app, "").wrap(WrapMode::Char).selectable(true),
+            status: text("").grow(1.0),
+            strip: Custom::new(app, Strip { phases: None, theme }).height(1),
+            tabs,
+            viewer: Viewer::new(app, syntax.clone()),
+            search_row: View::new(app).row().shrink(0.0).visible(false),
+            search: input("Search"),
+            search_count: text("").fg(theme.muted),
+            syntax,
+            editor: View::new(app).grow(1.0).visible(false),
+            environment_name: text(""),
+            hints: text("").fg(theme.muted).grow(1.0),
+            notice: text("").fg(theme.muted).shrink(0.0),
+            notice_width: Cell::new(0),
+        });
+        ui.lay_out();
+        ui.connect();
+        ui.load(project);
+        ui.set_pane(Pane::List);
+        ui
+    }
+
+    fn lay_out(&self) {
+        let (app, theme) = (&self.app, self.theme);
+        let line = || View::new(app).row().shrink(0.0);
+        let folder = self.root.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let top = line()
+            .padding_x(2)
+            .gap(2)
+            .child(&Text::new(app, "httpick").fg(theme.accent).bold())
+            .child(&Text::new(app, folder).fg(theme.muted).grow(1.0))
+            .child(&Text::new(app, "Environment").fg(theme.muted))
+            .child(&self.environment_name);
+        self.sidebar.add(&line().padding_x(2).padding_y(1).child(&self.filter)).add(&self.list);
+        let tabs = line().gap(3).margin_edge(Edge::Bottom, 1);
+        for tab in &self.tabs {
+            tabs.add(tab);
+        }
+        self.search_row.add(&Text::new(app, "/").fg(theme.accent).width(2)).add(&self.search).add(&self.search_count);
+        self.main
+            .add(&line().gap(2).margin_edge(Edge::Top, 1).child(&self.title).child(&self.location.clone().shrink(0.0)))
+            .add(&self.url.clone().shrink(0.0).max_height(3).margin_edge(Edge::Bottom, 1))
+            .add(&line().child(&self.status))
+            .add(&self.strip.clone().shrink(0.0).margin_edge(Edge::Bottom, 1))
+            .add(&tabs)
+            .add(&self.viewer.view)
+            .add(&self.search_row);
+        app.root()
+            .add(&top)
+            .add(&View::new(app).row().grow(1.0).child(&self.sidebar).child(&self.main).child(&self.editor))
+            .add(&line().padding_x(2).gap(2).child(&self.hints).child(&self.notice));
+    }
+
+    fn connect(self: &Rc<Self>) {
+        let ui = self.clone();
+        self.app.on_key_capture(move |cx, key| {
+            if ui.key(key) {
+                cx.stop_propagation();
+                cx.prevent_default();
+            }
+        });
+        let ui = self.clone();
+        self.app.on_message(move |_, project: &Project| {
+            if *ui.project.borrow() != *project {
+                ui.load(project.clone());
+                if project.problem.is_none() {
+                    ui.toast("Reloaded");
+                } else {
+                    // A problem must not wait behind a passing message.
+                    if let Some(timer) = ui.toast.take() {
+                        ui.app.cancel_timer(timer);
+                    }
+                    ui.show_notice();
+                }
+            }
+        });
+        let ui = self.clone();
+        self.app.on_message(move |_, finished: &Finished| ui.finish(finished));
+        let ui = self.clone();
+        self.app.on_resize(move |_, _, _| ui.arrange());
+        let ui = self.clone();
+        self.app.on_layout_changed(move |_, _, _| {
+            if ui.reveal.take() {
+                ui.scroll_to_selected();
+            }
+        });
+        let ui = self.clone();
+        self.filter.on_change(move |_, _| ui.fill_list());
+        let ui = self.clone();
+        self.search.on_change(move |_, query| {
+            ui.viewer.search(query);
+            ui.show_search();
+        });
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let ui = self.clone();
+            tab.mouse_pointer(MousePointer::POINTER).on_click(move |_, _| ui.set_tab(TABS[index].0));
+        }
+        // A click moves focus on its own; follow it.
+        let ui = self.clone();
+        self.viewer.on_focus(move || ui.follow_focus(Pane::Content));
+        let ui = self.clone();
+        self.list.on_focus(move |_, focused| {
+            if focused {
+                ui.follow_focus(Pane::List);
+            }
+        });
+        let ui = self.clone();
+        self.filter.on_focus(move |_, _| {
+            ui.pane.set(Pane::List);
+            ui.show_focus();
+        });
+    }
+
+    fn follow_focus(&self, pane: Pane) {
+        if self.pane.replace(pane) != pane {
+            self.show_focus();
+        }
+    }
+
+    // The project.
+
+    /// Takes in the project as it is on disk now.
+    fn load(self: &Rc<Self>, mut project: Project) {
+        let requests = std::mem::take(&mut project.requests);
+        let old = self.entries.take();
+        let known: Vec<&Request> = old.iter().map(|entry| &entry.request).collect();
+        let entries = carry_over(&known, &requests).into_iter().zip(&requests).map(|(from, request)| {
+            let (id, run) = from.map_or_else(
+                || {
+                    self.next_id.set(self.next_id.get() + 1);
+                    (self.next_id.get(), Run::Unsent)
+                },
+                |index| (old[index].id, old[index].run.take()),
+            );
+            Rc::new(Entry { id, request: request.clone(), run: RefCell::new(run) })
+        });
+        *self.entries.borrow_mut() = entries.collect();
+        project.requests = requests;
+        if project.problem.is_some() && project.environments.names.is_empty() {
+            // Half-typed YAML. Work with the last good values until it can be read again.
+            project.environments = self.project.take().environments;
+        }
+        {
+            let mut store = self.store.borrow_mut();
+            if !project.environments.names.contains(&store.environment) {
+                store.environment = project.environments.names.first().map_or("default", String::as_str).to_owned();
+            }
+        }
+        *self.project.borrow_mut() = project;
+        self.fill_list();
+        self.show_environment();
+        self.show_request();
+        if self.toast.get().is_none() {
+            self.show_notice();
+        }
+    }
+
+    fn entry(&self) -> Option<Rc<Entry>> {
+        let id = self.selected.get()?;
+        self.entries.borrow().iter().find(|entry| entry.id == id).cloned()
+    }
+
+    fn run(&self) -> Run {
+        self.entry().map_or(Run::Unsent, |entry| entry.run.borrow().clone())
+    }
+
+    fn find(&self, request: &Request, name: &str) -> Option<Found> {
+        let project = self.project.borrow();
+        let in_file = project.variables.get(&request.file).map_or(&[][..], Vec::as_slice);
+        self.store.borrow().find(&project.environments, in_file, &request.file, name)
+    }
+
+    fn original(&self, request: &Request, name: &str) -> Option<Found> {
+        let project = self.project.borrow();
+        let in_file = project.variables.get(&request.file).map_or(&[][..], Vec::as_slice);
+        self.store.borrow().original(&project.environments, in_file, &request.file, name)
+    }
+
+    /// Fills in variables to look at. Those that are new for each request, such as `{{$uuid}}`, stay.
+    fn fill(&self, request: &Request, text: &str) -> Filled {
+        send::fill(text, &|name| self.find(request, name).map(|found| found.value))
+    }
+
+    // Keys.
+
+    /// Handles a key before any widget. Returns whether it was used.
+    fn key(self: &Rc<Self>, key: &KeyEvent) -> bool {
+        if key.kind == KeyEventKind::Release || self.editing.get() {
+            return false;
+        }
+        if key.matches("ctrl+c") || key.matches("ctrl+z") {
+            return false;
+        }
+        if self.overlay.borrow().is_some() {
+            return self.overlay_key(key);
+        }
+        if self.filter.is_focused() {
+            match key.code {
+                KeyCode::Escape => {
+                    self.clear_filter();
+                    self.set_pane(Pane::List);
+                }
+                KeyCode::Enter | KeyCode::Tab => self.set_pane(Pane::List),
+                KeyCode::Down => self.step(1),
+                KeyCode::Up => self.step(-1),
+                _ => return false,
+            }
+            return true;
+        }
+        if self.search.is_focused() {
+            match key.code {
+                KeyCode::Escape => {
+                    self.viewer.clear();
+                    self.set_pane(Pane::Content);
+                }
+                KeyCode::Enter | KeyCode::Tab => self.set_pane(Pane::Content),
+                _ => return false,
+            }
+            return true;
+        }
+        let content = self.pane.get() == Pane::Content;
+        if key.matches("ctrl+d") || key.matches("ctrl+u") {
+            self.viewer.page(key.matches("ctrl+d"));
+            return true;
+        }
+        if key.modifiers.contains(Modifiers::CTRL) || key.modifiers.contains(Modifiers::ALT) {
+            // The viewer must not see it: it would type it.
+            return content;
+        }
+        match key.code {
+            KeyCode::Enter => self.send(),
+            KeyCode::Escape => self.escape(),
+            KeyCode::Tab if content => self.step_tab(1),
+            KeyCode::BackTab if content => self.step_tab(-1),
+            KeyCode::Tab | KeyCode::BackTab => self.set_pane(Pane::Content),
+            KeyCode::Char(digit @ '1'..='4') => {
+                self.set_tab(TABS[digit as usize - '1' as usize].0);
+                self.set_pane(Pane::Content);
+            }
+            KeyCode::Char('z') => {
+                self.zoomed.set(!self.zoomed.get());
+                self.set_pane(if self.zoomed.get() { Pane::Content } else { Pane::List });
+            }
+            KeyCode::Char('i') => self.edit(),
+            KeyCode::Char('s') => self.set_variables(None, AfterSaving::Stay),
+            KeyCode::Char('E') => self.pick_environment(),
+            KeyCode::Char('c') => self.copy_curl(),
+            KeyCode::Char('?') => self.show_keys(),
+            KeyCode::Char('q') => self.app.quit(),
+            KeyCode::PageDown | KeyCode::PageUp => self.viewer.page(key.code == KeyCode::PageDown),
+            KeyCode::Char('/') if content => {
+                self.search.set_value("");
+                self.viewer.start_search();
+                self.search_row.visible(true);
+                self.search.focus();
+                self.show_search();
+                self.show_focus();
+            }
+            _ if content => {
+                match self.viewer.key(key) {
+                    Outcome::Copy(text) => self.copy(&text, "Copied"),
+                    Outcome::Used => self.show_search(),
+                    Outcome::Unused => {}
+                }
+                // Even if it means nothing here: the viewer is an editor underneath and would type it.
+                return true;
+            }
+            KeyCode::Down | KeyCode::Char('j') => self.step(1),
+            KeyCode::Up | KeyCode::Char('k') => self.step(-1),
+            KeyCode::Char('g') | KeyCode::Home => self.step(isize::MIN),
+            KeyCode::Char('G') | KeyCode::End => self.step(isize::MAX),
+            KeyCode::Char('J' | '}') => self.step_file(true),
+            KeyCode::Char('K' | '{') => self.step_file(false),
+            KeyCode::Char('l') | KeyCode::Right => self.set_pane(Pane::Content),
+            KeyCode::Char('e') => self.edit(),
+            KeyCode::Char('y') => self.copy_body(),
+            KeyCode::Char('/') => {
+                self.zoomed.set(false);
+                self.arrange();
+                self.filter.focus();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn escape(self: &Rc<Self>) {
+        if let Run::Sending { cancel, .. } = self.run() {
+            cancel.store(true, Ordering::Relaxed);
+            if let Some(entry) = self.entry() {
+                self.set_run(&entry, Run::Unsent);
+            }
+            self.toast("Canceled");
+        } else if self.pane.get() == Pane::List {
+            self.clear_filter();
+        } else if self.viewer.clear() {
+            self.show_search();
+        } else {
+            self.set_pane(Pane::List);
+        }
+    }
+
+    fn clear_filter(self: &Rc<Self>) {
+        if !self.filter.value().is_empty() {
+            self.filter.set_value("");
+            self.fill_list();
+        }
+    }
+
+    // The request list.
+
+    fn fill_list(self: &Rc<Self>) {
+        let (app, theme) = (&self.app, self.theme);
+        let filter = self.filter.value().to_lowercase();
+        let matches = |request: &Request| {
+            let text =
+                format!("{} {} {} {}", request.method, request.title(), request.url, request.file).to_lowercase();
+            filter.split_whitespace().all(|word| text.contains(word))
+        };
+        self.list.clear();
+        let mut rows = Vec::new();
+        let mut file = String::new();
+        // ponytail: one set of widgets per request. Fine for hundreds; paint visible rows only if repos bring thousands.
+        for entry in self.entries.borrow().iter().filter(|entry| matches(&entry.request)) {
+            let request = &entry.request;
+            let heading = (request.file != file).then(|| {
+                let (folder, name) = request.file.rsplit_once('/').unwrap_or(("", &request.file));
+                let mut spans = vec![name.to_owned().fg(theme.foreground).bold()];
+                if !folder.is_empty() {
+                    spans.push(format!("  {folder}").fg(theme.muted));
+                }
+                let heading = Text::new(app, spans).wrap(WrapMode::None).truncate(true).margin_x(2).shrink(0.0);
+                self.list.add(&if file.is_empty() { heading.clone() } else { heading.margin_edge(Edge::Top, 1) });
+                heading
+            });
+            file.clone_from(&request.file);
+            let marker = Text::new(app, " ").fg(theme.accent).width(2);
+            let status = Text::new(app, "").width(4).align(Alignment::Right);
+            let method = Text::new(app, &request.method).fg(method_color(&theme, &request.method)).width(8);
+            let name = Text::new(app, request.title()).wrap(WrapMode::None).truncate(true).grow(1.0);
+            let view = View::new(app)
+                .row()
+                .height(1)
+                .shrink(0.0)
+                .padding_edge(Edge::Right, 2)
+                .mouse_pointer(MousePointer::POINTER)
+                .child(&marker)
+                .child(&method.shrink(0.0))
+                .child(&name)
+                .child(&status.clone().shrink(0.0));
+            let (ui, id) = (self.clone(), entry.id);
+            view.on_click(move |_, _| {
+                if !ui.editing.get() {
+                    ui.select(Some(id));
+                }
+            });
+            self.list.add(&view);
+            rows.push(Row { id, heading, view, marker, status });
+        }
+        if rows.is_empty() {
+            let hint = if self.entries.borrow().is_empty() {
+                format!("There are no .http or .rest files in {}. Add one and it shows up here.", self.root.display())
+            } else {
+                format!("No request matches “{}”. Press esc to clear the filter.", self.filter.value())
+            };
+            self.list.add(&Text::new(app, hint).fg(theme.muted).margin_x(2));
+        }
+        let keep = self.selected.get().filter(|id| rows.iter().any(|row| row.id == *id));
+        let selected = keep.or(rows.first().map(|row| row.id));
+        *self.rows.borrow_mut() = rows;
+        self.reveal.set(true);
+        if selected == self.selected.get() {
+            self.show_rows();
+        } else {
+            self.select(selected);
+        }
+    }
+
+    fn select(&self, id: Option<u64>) {
+        self.selected.set(id);
+        self.show_rows();
+        self.show_request();
+        self.scroll_to_selected();
+    }
+
+    fn position(&self) -> Option<usize> {
+        self.rows.borrow().iter().position(|row| Some(row.id) == self.selected.get())
+    }
+
+    /// Moves the selection by rows, stopping at either end.
+    fn step(&self, by: isize) {
+        let Some(at) = self.position() else { return };
+        let last = self.rows.borrow().len() - 1;
+        let to = at.saturating_add_signed(by).min(last);
+        let id = self.rows.borrow()[to].id;
+        self.select(Some(id));
+    }
+
+    /// Moves to the first request of the next file, or of this or the previous one.
+    fn step_file(&self, forward: bool) {
+        let Some(at) = self.position() else { return };
+        let target = {
+            let rows = self.rows.borrow();
+            let mut starts = (0..rows.len()).filter(|&index| rows[index].heading.is_some());
+            let start =
+                if forward { starts.find(|&start| start > at) } else { starts.take_while(|&start| start < at).last() };
+            start.map(|index| rows[index].id)
+        };
+        if target.is_some() {
+            self.select(target);
+        }
+    }
+
+    fn scroll_to_selected(&self) {
+        let Some(at) = self.position() else { return };
+        let row = &self.rows.borrow()[at];
+        if let Some(heading) = &row.heading {
+            self.list.scroll_into_view(heading);
+        }
+        self.list.scroll_into_view(&row.view);
+    }
+
+    fn show_rows(&self) {
+        let theme = self.theme;
+        let focused = self.pane.get() == Pane::List;
+        let entries = self.entries.borrow();
+        for row in self.rows.borrow().iter() {
+            let selected = Some(row.id) == self.selected.get();
+            row.view.bg(if selected { theme.highlight_bg } else { Color::TRANSPARENT });
+            row.marker.set_text(if selected { "▌" } else { " " }).fg(if focused { theme.accent } else { theme.thumb });
+            let Some(entry) = entries.iter().find(|entry| entry.id == row.id) else { continue };
+            match &*entry.run.borrow() {
+                Run::Unsent => row.status.set_text(""),
+                Run::Sending { .. } => row.status.set_text(SPINNER[self.frame.get()]).fg(theme.accent),
+                Run::Done(shown) => {
+                    row.status.set_text(shown.0.status.to_string()).fg(status_color(&theme, shown.0.status))
+                }
+                Run::Failed(_) => row.status.set_text("ERR").fg(theme.error),
+            };
+        }
+    }
+
+    // The right side.
+
+    fn show_request(&self) {
+        let theme = self.theme;
+        if let Some(entry) = self.entry() {
+            let request = &entry.request;
+            self.title.set_text([
+                format!("{} ", request.method).fg(method_color(&theme, &request.method)).bold(),
+                request.title().bold(),
+            ]);
+            self.location.set_text(format!("{}:{}", request.file, request.first_line));
+            let url = self.fill(request, &request.url);
+            let mut spans = Vec::new();
+            let mut at = 0;
+            for part in url.parts.iter().filter(|part| !is_known(part)) {
+                spans.push(url.text[at..part.range.start].fg(theme.muted));
+                spans.push(url.text[part.range.clone()].fg(theme.error).bold());
+                at = part.range.end;
+            }
+            spans.push(url.text[at..].fg(theme.muted));
+            self.url.set_text(spans);
+        } else {
+            for text in [&self.title, &self.location, &self.url] {
+                text.set_text("");
+            }
+        }
+        self.show_status();
+        self.show_content();
+    }
+
+    fn show_status(&self) {
+        let theme = self.theme;
+        let mut phases = None;
+        match self.run() {
+            Run::Unsent => self.status.set_text(match self.entry() {
+                Some(_) => vec!["Not sent yet. Press ".fg(theme.muted), "enter".bold(), " to send.".fg(theme.muted)],
+                None => vec![],
+            }),
+            Run::Sending { since, .. } => self.status.set_text([
+                format!("{} Sending", SPINNER[self.frame.get()]).fg(theme.accent).bold(),
+                format!("   {:.1} s", since.elapsed().as_secs_f32()).into(),
+                "   esc cancels".fg(theme.muted),
+            ]),
+            Run::Done(shown) => {
+                let response = &shown.0;
+                phases = Some(response.phases);
+                let skipped = self.entry().is_some_and(|entry| entry.request.has_script);
+                self.status.set_text([
+                    format!("{} {}", response.status, response.reason).fg(status_color(&theme, response.status)).bold(),
+                    format!("   {}", milliseconds(response.total())).into(),
+                    format!("   {}", size(response.body.len() as u64)).into(),
+                    format!("   {}", response.header("content-type").unwrap_or_default()).fg(theme.muted),
+                    if skipped { "   script not run" } else { "" }.fg(theme.warning),
+                ])
+            }
+            Run::Failed(_) => self.status.set_text("Not delivered".fg(theme.error).bold()),
+        };
+        self.strip.update(|strip| strip.phases = phases);
+    }
+
+    /// The chosen tab, or the request itself while there is nothing else to show.
+    fn shown_tab(&self) -> Tab {
+        let sent = matches!(self.run(), Run::Done(_) | Run::Failed(_));
+        if self.tab.get() == Tab::Body && !sent { Tab::Request } else { self.tab.get() }
+    }
+
+    fn set_tab(&self, tab: Tab) {
+        if self.editing.get() {
+            return;
+        }
+        self.tab.set(tab);
+        self.show_content();
+    }
+
+    fn step_tab(&self, by: isize) {
+        let at = TABS.iter().position(|(tab, _)| *tab == self.shown_tab()).unwrap_or(0) as isize;
+        let mut to = (at + by).rem_euclid(TABS.len() as isize) as usize;
+        // Without a response, Body shows the request too. Do not stop there twice.
+        if TABS[to].0 == Tab::Body && !matches!(self.run(), Run::Done(_) | Run::Failed(_)) {
+            to = (to as isize + by).rem_euclid(TABS.len() as isize) as usize;
+        }
+        self.set_tab(TABS[to].0);
+    }
+
+    fn show_tabs(&self) {
+        let theme = self.theme;
+        let shown = self.shown_tab();
+        for (index, ((tab, name), text)) in TABS.iter().zip(&self.tabs).enumerate() {
+            let style = match *tab == shown {
+                true if self.pane.get() == Pane::Content => Style::new().fg(theme.accent).bold().underline(),
+                true => Style::new().fg(theme.foreground).bold().underline(),
+                false => Style::new().fg(theme.muted),
+            };
+            text.set_text([format!("{} ", index + 1).fg(theme.thumb), Span::styled(*name, style)]);
+        }
+    }
+
+    fn show_content(&self) {
+        let theme = self.theme;
+        self.show_tabs();
+        self.filled.take();
+        let note = |text: String| {
+            let marks = vec![(0..text.len(), Style::new().fg(theme.muted))];
+            self.viewer.show(text, None, marks, None);
+        };
+        match (self.shown_tab(), self.run()) {
+            (Tab::Request, _) => self.show_request_text(),
+            (_, Run::Unsent) => note("Nothing yet. Press enter to send the request.".into()),
+            (_, Run::Sending { .. }) => note("Waiting for the response.".into()),
+            (_, Run::Failed(message)) => self.viewer.show(message, None, Vec::new(), None),
+            (Tab::Body, Run::Done(shown)) => match &shown.1 {
+                _ if shown.0.body.is_empty() => note("The response has no body.".into()),
+                None => note(format!(
+                    "The body is not text, so it is not shown. It has {}.",
+                    size(shown.0.body.len() as u64)
+                )),
+                Some(text) => self.viewer.show(text.clone(), shown.0.is_json().then_some("json"), Vec::new(), Some(1)),
+            },
+            (Tab::Headers, Run::Done(shown)) => {
+                let mut content = Marked::default();
+                for (name, value) in &shown.0.headers {
+                    content.push(&format!("{name}: "), Some(Style::new().fg(theme.focus)));
+                    content.push(&format!("{value}\n"), None);
+                }
+                self.viewer.show(content.text, None, content.marks, Some(1));
+            }
+            (Tab::Timing, Run::Done(shown)) => self.show_timing(&shown.0),
+        }
+        self.show_search();
+    }
+
+    /// Shows the request's own lines, as they are in the file, with variables filled in.
+    fn show_request_text(&self) {
+        let Some(entry) = self.entry() else { return self.viewer.show(String::new(), None, Vec::new(), None) };
+        let (request, theme) = (&entry.request, self.theme);
+        let muted = Style::new().fg(theme.muted);
+        let mut content = Marked::default();
+        let mut variables = Vec::new();
+        let mut filled = Vec::new();
+        let mut body = 0..0;
+        for (index, line) in request.lines.iter().enumerate() {
+            let in_body = request.body.contains(&index);
+            // Scripts and comments are not sent, so nothing is filled in there.
+            let sent = in_body || index < request.body.start && !line.trim_start().starts_with(['#', '/', '<', '@']);
+            let line = if sent { self.fill(request, line) } else { Filled { text: line.clone(), parts: Vec::new() } };
+            let start = content.text.len();
+            if index == request.body.start {
+                body.start = start;
+            }
+            let name = line.text.find(':').filter(|_| sent && !in_body && !line.text.contains("://"));
+            if let Some(end) = name {
+                content.push(&line.text[..end], Some(Style::new().fg(theme.focus)));
+                content.push(&line.text[end..], None);
+            } else {
+                content.push(&line.text, (!sent).then_some(muted));
+            }
+            if in_body {
+                body.end = content.text.len();
+            }
+            content.push("\n", None);
+            for part in &line.parts {
+                let color = if is_known(part) { theme.accent } else { theme.error };
+                variables.push((start + part.range.start..start + part.range.end, Style::new().fg(color)));
+            }
+            filled.push(line);
+        }
+        content.text.pop();
+        let source = &content.text[body.start..body.end.max(body.start)];
+        if source.trim_start().starts_with(['{', '[']) && source.len() < HIGHLIGHT_BYTES {
+            let mut at = body.start;
+            for span in highlight(source, "json", &self.syntax).into_iter().flatten() {
+                let end = at + span.content.len();
+                if span.style != Style::new() {
+                    content.marks.push((at..end, span.style));
+                }
+                at = end;
+            }
+        }
+        content.marks.extend(variables);
+        *self.filled.borrow_mut() = filled;
+        self.viewer.show(content.text, None, content.marks, Some(request.first_line));
+    }
+
+    fn show_timing(&self, response: &Response) {
+        let mut content = Marked::default();
+        let muted = Some(Style::new().fg(self.theme.muted));
+        let total = response.total().max(0.001);
+        let mut start = 0.0;
+        for ((name, ms), color) in PHASES.iter().zip(response.phases).zip(phase_colors(&self.theme)) {
+            if ms > 0.0 {
+                content.push(&format!("{name:<16}"), muted);
+                // Each bar starts where the one before it ended, on a 40-cell scale.
+                let indent = " ".repeat((start / total * 40.0) as usize);
+                content.push(&format!("{:>10}  {indent}", milliseconds(ms)), None);
+                content.push(&"━".repeat(((ms / total * 40.0) as usize).max(1)), Some(Style::new().fg(color)));
+                content.push("\n", None);
+                start += ms;
+            }
+        }
+        content.push(&format!("{:<16}", "Total"), muted);
+        content.push(&format!("{:>10}\n\n", milliseconds(total)), None);
+        let redirects = response.redirects.to_string();
+        for (name, value) in [
+            ("URL", response.url.as_str()),
+            ("Redirects", if response.redirects > 0 { &redirects } else { "" }),
+            ("Protocol", &response.protocol),
+            ("Address", &response.address),
+            ("Received", &size(response.received)),
+        ] {
+            if !value.is_empty() {
+                content.push(&format!("{name:<18}"), muted);
+                content.push(&format!("{value}\n"), None);
+            }
+        }
+        self.viewer.show(content.text, None, content.marks, None);
+    }
+
+    fn show_search(&self) {
+        let shown = self.search.is_focused() || self.viewer.has_search();
+        self.search_row.visible(shown);
+        if shown {
+            let text = match self.viewer.match_position() {
+                (_, 0) if self.viewer.has_search() => "No matches".into(),
+                (_, 0) => String::new(),
+                (at, count) => format!("{at} of {count}"),
+            };
+            self.search_count.set_text(text);
+        }
+    }
+
+    // Panes.
+
+    fn set_pane(&self, pane: Pane) {
+        self.pane.set(pane);
+        if pane == Pane::List {
+            self.zoomed.set(false);
+        }
+        self.arrange();
+        match pane {
+            Pane::List => self.list.focus(),
+            Pane::Content => self.viewer.focus(),
+        }
+        self.show_search();
+        self.show_focus();
+    }
+
+    /// Shows the panes that fit.
+    fn arrange(&self) {
+        let narrow = self.app.size().0 < NARROW;
+        let editing = self.editing.get();
+        let list = if narrow { !editing && self.pane.get() == Pane::List } else { !self.zoomed.get() };
+        self.sidebar.visible(list);
+        self.sidebar.width(if narrow { Length::percent(100.0) } else { Length::from(SIDEBAR_WIDTH) });
+        self.main.visible(!editing && !(narrow && list));
+        self.editor.visible(editing);
+        self.show_focus();
+    }
+
+    fn show_focus(&self) {
+        self.show_rows();
+        self.show_tabs();
+        let hints: &[(&str, &str)] = if self.editing.get() {
+            &[(":wq", "Save and return"), (":q!", "Discard and return")]
+        } else if self.filter.is_focused() {
+            &[("enter", "Keep filter"), ("esc", "Clear"), ("↑↓", "Move")]
+        } else if self.search.is_focused() {
+            &[("enter", "Keep"), ("esc", "Clear")]
+        } else if self.pane.get() == Pane::Content {
+            &[
+                ("esc", "Requests"),
+                ("tab", "Next view"),
+                ("i", "Edit"),
+                ("s", "Variables"),
+                ("v y", "Copy"),
+                ("/", "Search"),
+                ("?", "Keys"),
+            ]
+        } else {
+            &[
+                ("enter", "Send"),
+                ("tab", "Response"),
+                ("i", "Edit"),
+                ("s", "Variables"),
+                ("E", "Environment"),
+                ("/", "Filter"),
+                ("?", "Keys"),
+            ]
+        };
+        // "? Keys" comes last and lists the rest, so it stays when there is little room.
+        let width = |(key, label): &(&str, &str)| key.chars().count() + label.chars().count() + 4;
+        let last = hints.last().map_or(0, width);
+        let mut room = usize::from(self.app.size().0).saturating_sub(self.notice_width.get() + 6 + last);
+        let fitting = hints[..hints.len() - 1].iter().take_while(|hint| {
+            let fits = width(hint) <= room;
+            room = room.saturating_sub(width(hint));
+            fits
+        });
+        let spans = fitting
+            .chain(hints.last())
+            .flat_map(|(key, label)| [key.fg(self.theme.foreground), format!(" {label}   ").into()]);
+        self.hints.set_text(spans.collect::<Vec<_>>());
+    }
+
+    // Sending.
+
+    fn send(self: &Rc<Self>) {
+        let Some(entry) = self.entry() else { return };
+        if matches!(*entry.run.borrow(), Run::Sending { .. }) {
+            return;
+        }
+        let request = &entry.request;
+        let names = send::variables(request, &|name| self.find(request, name));
+        if let Some(missing) = names.iter().find(|name| self.find(request, name).is_none()) {
+            return self.set_variables(Some(missing), AfterSaving::Send);
+        }
+        let prepared = match self.prepare(request) {
+            Ok(prepared) => prepared,
+            Err(message) => return self.set_run(&entry, Run::Failed(message)),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.set_run(&entry, Run::Sending { since: Instant::now(), cancel: cancel.clone() });
+        let (proxy, id) = (self.app.proxy(), entry.id);
+        std::thread::spawn(move || {
+            let result = send::send(&prepared, &cancel).map(|response| {
+                let text = response.text();
+                Arc::new((response, text))
+            });
+            // The app may be gone by now, and nobody waits for the answer then.
+            let _ = proxy.send(Finished { id, cancel, result });
+        });
+        if self.app.size().0 < NARROW {
+            self.set_pane(Pane::Content);
+        }
+    }
+
+    fn prepare(&self, request: &Request) -> Result<send::Prepared, String> {
+        let path = self.root.join(&request.file);
+        let find = |name: &str| match self.find(request, name) {
+            Some(found) => Some(found.value),
+            None => send::dynamic(name),
+        };
+        send::prepare(request, path.parent().unwrap_or(&self.root), &find)
+    }
+
+    fn finish(self: &Rc<Self>, finished: &Finished) {
+        let entry = self.entries.borrow().iter().find(|entry| entry.id == finished.id).cloned();
+        let Some(entry) = entry else { return };
+        let current =
+            matches!(&*entry.run.borrow(), Run::Sending { cancel, .. } if Arc::ptr_eq(cancel, &finished.cancel));
+        if current {
+            let run = finished.result.clone().map_or_else(Run::Failed, Run::Done);
+            self.set_run(&entry, run);
+        }
+    }
+
+    fn set_run(self: &Rc<Self>, entry: &Rc<Entry>, run: Run) {
+        let answered = matches!(run, Run::Done(_) | Run::Failed(_));
+        *entry.run.borrow_mut() = run;
+        let sending = self.entries.borrow().iter().any(|entry| matches!(*entry.run.borrow(), Run::Sending { .. }));
+        if !sending {
+            self.spinner.take();
+        } else if self.spinner.borrow().is_none() {
+            let ui = self.clone();
+            let ticking = self.app.on_animation_tick(12.5, move |_, tick| {
+                ui.frame.set((ui.frame.get() + tick.ticks as usize) % SPINNER.len());
+                ui.show_rows();
+                if matches!(ui.run(), Run::Sending { .. }) {
+                    ui.show_status();
+                }
+            });
+            *self.spinner.borrow_mut() = Some(ticking);
+        }
+        self.show_rows();
+        if self.selected.get() == Some(entry.id) {
+            // Whoever sends from the request wants to see the answer.
+            if answered && self.tab.get() == Tab::Request {
+                self.tab.set(Tab::Body);
+            }
+            self.show_status();
+            self.show_content();
+        }
+    }
+
+    // Copying.
+
+    fn copy(self: &Rc<Self>, text: &str, message: &str) {
+        self.toast(if self.app.copy_to_clipboard(text) { message } else { "Could not copy" });
+    }
+
+    fn copy_body(self: &Rc<Self>) {
+        match self.run() {
+            Run::Done(shown) if shown.1.as_ref().is_some_and(|text| !text.is_empty()) => {
+                self.copy(shown.1.as_deref().unwrap_or_default(), "Copied the response body");
+            }
+            _ => self.toast("There is no response body to copy"),
+        }
+    }
+
+    fn copy_curl(self: &Rc<Self>) {
+        let Some(entry) = self.entry() else { return };
+        match self.prepare(&entry.request) {
+            Ok(prepared) => self.copy(&prepared.curl(), "Copied as cURL"),
+            Err(message) => self.toast(&message),
+        }
+    }
+
+    // The editor.
+
+    /// Opens the request's file in the user's editor, on the character under the cursor if the request shows.
+    fn edit(self: &Rc<Self>) {
+        let Some(entry) = self.entry() else { return };
+        let request = &entry.request;
+        let (mut line, mut column) = (0, 0);
+        if self.pane.get() == Pane::Content && self.shown_tab() == Tab::Request {
+            (line, column) = self.viewer.cursor();
+            column = self.filled.borrow().get(line).map_or(0, |filled| filled.source_of(column));
+        }
+        let mut editor = ["VISUAL", "EDITOR"].iter().filter_map(|name| std::env::var(name).ok());
+        let editor = editor.find(|name| !name.trim().is_empty()).unwrap_or("vim".into());
+        let place = editor_place(&editor, request.first_line + line, column + 1);
+        // The variables may carry arguments, so a shell splits them, as Git does.
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", &format!(r#"exec {editor} "$@""#), "sh", &place])
+            .arg(Path::new(".").join(&request.file))
+            .current_dir(&self.root);
+        let terminal = TerminalView::new(&self.app).grow(1.0);
+        let ui = self.clone();
+        terminal.on_exit(move |_, status| {
+            let ui = ui.clone();
+            // The terminal is still running this handler, so remove it afterwards.
+            ui.app.clone().defer(move |_| {
+                ui.close_editor();
+                if !status.success() {
+                    ui.toast("The editor closed with an error. Check $EDITOR.");
+                }
+            });
+        });
+        self.editing.set(true);
+        self.editor.add(&terminal);
+        self.set_focusable(false);
+        self.arrange();
+        terminal.focus();
+        if let Err(error) = terminal.spawn(command) {
+            self.close_editor();
+            self.toast(&format!("Could not start the editor: {error}"));
+        }
+    }
+
+    /// While the editor is open, clicks beside it must not take its keys away.
+    fn set_focusable(&self, focusable: bool) {
+        self.list.focusable(focusable);
+        self.filter.focusable(focusable);
+        self.viewer.focusable(focusable);
+    }
+
+    fn close_editor(&self) {
+        self.editing.set(false);
+        self.editor.clear();
+        self.set_focusable(true);
+        self.set_pane(self.pane.get());
+    }
+
+    // Variables.
+
+    /// Opens a dialog with every variable of the request. Starts on `first`, else on the one under the cursor.
+    fn set_variables(self: &Rc<Self>, first: Option<&str>, after: AfterSaving) {
+        let Some(entry) = self.entry() else { return };
+        let (request, app, theme) = (&entry.request, &self.app, self.theme);
+        let names = send::variables(request, &|name| self.find(request, name));
+        if names.is_empty() {
+            return self.toast("This request has no variables");
+        }
+        let under_cursor = (self.pane.get() == Pane::Content).then(|| self.variable_under_cursor()).flatten();
+        let start = first.map(str::to_owned).or(under_cursor);
+        let width = names.iter().map(|name| name.chars().count()).max().unwrap_or(0).clamp(8, 28) as u32 + 2;
+        let rows = View::new(app);
+        let mut fields = Vec::new();
+        for name in names {
+            let found = self.find(request, &name);
+            let source = match found.as_ref().map(|found| found.source) {
+                None => "not set".fg(theme.error),
+                Some(Source::Changed) => "changed".fg(theme.accent),
+                Some(Source::Request) => "from the file".fg(theme.muted),
+                Some(Source::Environment) => "environment".fg(theme.muted),
+            };
+            let input = Input::new(app).max_length(100_000).bind("ctrl+v", EditorAction::Paste).grow(1.0);
+            input.set_value(found.map(|found| found.value).unwrap_or_default());
+            let label = Text::new(app, &name).wrap(WrapMode::None).truncate(true).width(width).shrink(0.0);
+            let source = Text::new(app, source).width(15).align(Alignment::Right).shrink(0.0);
+            rows.add(&View::new(app).row().shrink(0.0).child(&label).child(&input).child(&source));
+            fields.push(Field { name, input });
+        }
+        let action = if after == AfterSaving::Send { " Save and send   " } else { " Save   " };
+        let key = |key: &'static str| key.fg(theme.foreground);
+        let hint = Text::new(
+            app,
+            vec![
+                key("enter"),
+                action.into(),
+                key("tab"),
+                " Next   ".into(),
+                key("ctrl+r"),
+                " Reset   ".into(),
+                key("esc"),
+                " Cancel".into(),
+            ],
+        );
+        rows.add(&hint.fg(theme.muted).margin_edge(Edge::Top, 1));
+        let title = format!("Variables in {}", self.store.borrow().environment);
+        let view = self.overlay_view(&title, 92, &rows);
+        let focus = fields.iter().position(|field| Some(&field.name) == start.as_ref()).unwrap_or(0);
+        fields[focus].input.focus();
+        *self.overlay.borrow_mut() = Some(Overlay::Variables(view, fields, after));
+    }
+
+    fn variable_under_cursor(&self) -> Option<String> {
+        let (line, column) = self.viewer.cursor();
+        let filled = self.filled.borrow();
+        filled.get(line)?.parts.iter().find(|part| part.range.contains(&column)).map(|part| part.name.clone())
+    }
+
+    fn save_variables(self: &Rc<Self>) {
+        let Some(entry) = self.entry() else { return self.close_overlay() };
+        let request = &entry.request;
+        let (changes, after) = match &*self.overlay.borrow() {
+            Some(Overlay::Variables(_, fields, after)) => {
+                let values = fields.iter().map(|field| (field.name.clone(), field.input.value()));
+                (values.collect::<Vec<_>>(), *after)
+            }
+            _ => return,
+        };
+        for (name, value) in changes {
+            let found = self.find(request, &name);
+            if found.as_ref().is_some_and(|found| found.value == value) {
+                continue;
+            }
+            let original = self.original(request, &name).map(|found| found.value);
+            let same = original.as_ref() == Some(&value) || original.is_none() && value.is_empty();
+            let scope = found.map(|found| found.scope).unwrap_or_default();
+            self.store.borrow_mut().set(&scope, &name, (!same).then_some(value));
+        }
+        let saved = self.store.borrow().save();
+        self.close_overlay();
+        self.show_request();
+        if let Err(error) = saved {
+            self.toast(&format!("Kept until you quit, but could not be saved: {error}"));
+        }
+        let ready = send::variables(request, &|name| self.find(request, name))
+            .iter()
+            .all(|name| self.find(request, name).is_some());
+        if after == AfterSaving::Send {
+            if ready { self.send() } else { self.toast("Not sent: a variable is not set") }
+        }
+    }
+
+    // Overlays and messages.
+
+    fn overlay_key(self: &Rc<Self>, key: &KeyEvent) -> bool {
+        let move_by = match key.code {
+            KeyCode::Tab | KeyCode::Down => 1,
+            KeyCode::BackTab | KeyCode::Up => -1,
+            _ => 0,
+        };
+        let mut reset = None;
+        match &*self.overlay.borrow() {
+            Some(Overlay::Variables(_, fields, _)) => {
+                let at = fields.iter().position(|field| field.input.is_focused()).unwrap_or(0);
+                if move_by != 0 {
+                    let to = (at as isize + move_by).rem_euclid(fields.len() as isize) as usize;
+                    fields[to].input.focus();
+                    return true;
+                }
+                if key.matches("ctrl+r") {
+                    reset = Some((fields[at].name.clone(), fields[at].input.clone()));
+                } else if !matches!(key.code, KeyCode::Escape | KeyCode::Enter) {
+                    return false;
+                }
+            }
+            _ => {
+                if !["escape", "q", "?", "E"].iter().any(|name| key.matches(*name)) {
+                    return false;
+                }
+            }
+        }
+        if let Some((name, input)) = reset {
+            let original = self.entry().and_then(|entry| self.original(&entry.request, &name));
+            input.set_value(original.map(|found| found.value).unwrap_or_default());
+        } else if key.code == KeyCode::Enter {
+            self.save_variables();
+        } else {
+            self.close_overlay();
+        }
+        true
+    }
+
+    fn overlay_view(&self, title: &str, width: u32, content: &impl Widget) -> View {
+        let theme = self.theme;
+        let panel = View::new(&self.app)
+            .border(BorderStyle::Rounded)
+            .border_color(theme.accent)
+            .title(format!(" {title} "))
+            .bg(theme.surface)
+            .padding_x(2)
+            .padding_y(1)
+            .width(width.min(u32::from(self.app.size().0)))
+            .child(content);
+        let backdrop = View::new(&self.app)
+            .absolute()
+            .position(Edge::Left, 0)
+            .position(Edge::Top, 0)
+            .size(Length::percent(100.0), Length::percent(100.0))
+            .justify(Justify::Center)
+            .align_items(Align::Center)
+            .z_index(10)
+            .bg(theme.background.with_alpha(170))
+            .child(&panel);
+        self.app.root().add(&backdrop);
+        backdrop
+    }
+
+    fn close_overlay(&self) {
+        if let Some(Overlay::Plain(view) | Overlay::Variables(view, ..)) = self.overlay.take() {
+            view.detach();
+        }
+        self.set_pane(self.pane.get());
+    }
+
+    fn show_keys(&self) {
+        let keys = View::new(&self.app);
+        for (key, action) in KEYS {
+            let key = Text::new(&self.app, *key).fg(self.theme.accent).width(18);
+            let key = if action.is_empty() { key.fg(self.theme.foreground).bold() } else { key };
+            keys.add(&View::new(&self.app).row().height(1).child(&key).child(&Text::new(&self.app, *action)));
+        }
+        let view = self.overlay_view("Keys", 68, &keys);
+        *self.overlay.borrow_mut() = Some(Overlay::Plain(view));
+        self.app.blur();
+    }
+
+    fn pick_environment(self: &Rc<Self>) {
+        let names = self.project.borrow().environments.names.clone();
+        if names.len() < 2 {
+            return self.toast(&format!("Add more environments to {}", crate::env::FILE));
+        }
+        let current = names.iter().position(|name| *name == self.store.borrow().environment).unwrap_or(0);
+        let height = names.len().min(12) as u32;
+        let select = Select::new(&self.app).options(names).show_description(false).select(current).height(height);
+        let ui = self.clone();
+        select.on_select(move |_, _, option| {
+            ui.store.borrow_mut().environment = option.name.clone();
+            let saved = ui.store.borrow().save();
+            if let Err(error) = saved {
+                ui.toast(&format!("Could not remember the environment: {error}"));
+            }
+            ui.show_environment();
+            ui.show_request();
+            let ui = ui.clone();
+            ui.app.clone().defer(move |_| ui.close_overlay());
+        });
+        let view = self.overlay_view("Environment", 48, &select);
+        *self.overlay.borrow_mut() = Some(Overlay::Plain(view));
+        select.focus();
+    }
+
+    fn show_environment(&self) {
+        self.environment_name.set_text(self.store.borrow().environment.clone().bold());
+    }
+
+    fn show_notice(&self) {
+        let (text, color) = {
+            let project = self.project.borrow();
+            match &project.problem {
+                Some(problem) => (problem.clone(), self.theme.error),
+                None if project.files == 1 => ("Watching 1 file".into(), self.theme.muted),
+                None => (format!("Watching {} files", project.files), self.theme.muted),
+            }
+        };
+        self.set_notice(&text, color);
+    }
+
+    fn set_notice(&self, text: &str, color: Color) {
+        self.notice.set_text(text).fg(color);
+        self.notice_width.set(text.chars().count());
+        self.show_focus();
+    }
+
+    /// Shows a message in the corner for a moment.
+    fn toast(self: &Rc<Self>, message: &str) {
+        self.set_notice(message, self.theme.warning);
+        let ui = self.clone();
+        let timer = self.app.set_timeout(Duration::from_secs(3), move |_| {
+            ui.toast.set(None);
+            ui.show_notice();
+        });
+        if let Some(previous) = self.toast.replace(Some(timer)) {
+            self.app.cancel_timer(previous);
+        }
+    }
+}
+
+/// Text put together from pieces, some with a style.
+#[derive(Default)]
+struct Marked {
+    text: String,
+    marks: Vec<(Range<usize>, Style)>,
+}
+
+impl Marked {
+    fn push(&mut self, text: &str, style: Option<Style>) {
+        let start = self.text.len();
+        self.text += text;
+        if let Some(style) = style {
+            self.marks.push((start..self.text.len(), style));
+        }
+    }
+}
+
+/// Whether a placeholder will have a value when the request is sent.
+fn is_known(part: &send::Part) -> bool {
+    part.set || send::dynamic(&part.name).is_some()
+}
+
+/// The argument that opens an editor at a place. `+N` works in most, and Vim can go to a column too.
+fn editor_place(editor: &str, line: usize, column: usize) -> String {
+    let program = editor.split_whitespace().next().unwrap_or_default();
+    let name = program.rsplit('/').next().unwrap_or_default();
+    if ["vi", "vim", "nvim", "mvim"].contains(&name) {
+        format!("+call cursor({line},{column})")
+    } else {
+        format!("+{line}")
+    }
+}
+
+/// For each new request, the old one it continues: the same one if it is still there, else the one in its place.
+fn carry_over(old: &[&Request], new: &[Request]) -> Vec<Option<usize>> {
+    let mut free = vec![true; old.len()];
+    let mut from: Vec<Option<usize>> = vec![None; new.len()];
+    let same =
+        |a: &Request, b: &Request| a.file == b.file && a.name == b.name && a.method == b.method && a.url == b.url;
+    for (request, from) in new.iter().zip(&mut from) {
+        *from = old.iter().zip(&free).position(|(old, free)| *free && same(old, request));
+        if let Some(index) = *from {
+            free[index] = false;
+        }
+    }
+    for (index, request) in new.iter().enumerate() {
+        if from[index].is_none() {
+            let place = new[..index].iter().filter(|other| other.file == request.file).count();
+            let in_place = (0..old.len()).filter(|&at| old[at].file == request.file).nth(place);
+            if let Some(at) = in_place.filter(|&at| free[at]) {
+                free[at] = false;
+                from[index] = Some(at);
+            }
+        }
+    }
+    from
+}
+
+fn milliseconds(ms: f64) -> String {
+    if ms < 10.0 { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") }
+}
+
+fn size(bytes: u64) -> String {
+    match bytes {
+        0..1000 => format!("{bytes} B"),
+        1000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1000.0),
+        _ => format!("{:.1} MB", bytes as f64 / 1_000_000.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{send, theme, watch};
+    use opentui::testing::TestApp;
+    use std::fs;
+
+    struct Test {
+        app: TestApp,
+        ui: Rc<Ui>,
+        folder: PathBuf,
+    }
+
+    impl Drop for Test {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    fn start(name: &str, width: u16) -> Test {
+        let folder = std::env::temp_dir().join(format!("httpick-ui-{name}-{}", std::process::id()));
+        let root = folder.join("project");
+        fs::create_dir_all(root.join("api")).unwrap();
+        let host = send::tests::echo_server();
+        fs::write(
+            root.join("api/horses.http"),
+            "### Show horse\nGET {{domain}}/json/{{horse_id}}\nAccept: application/json\n\n### Slow one\nGET {{domain}}/slow\n",
+        )
+        .unwrap();
+        fs::write(root.join("other.http"), "### Create\nPOST {{domain}}/new\n\n{\"name\": \"{{name}}\"}\n").unwrap();
+        fs::write(
+            root.join(crate::env::FILE),
+            format!("shared:\n  horse_id: 7\nlocal:\n  domain: http://{host}\nstage:\n  domain: http://stage\n"),
+        )
+        .unwrap();
+        let app = TestApp::with_options(width, 36, AppOptions::default().with_theme(theme::DARK));
+        let store = Store::open_in(folder.join("state")).unwrap();
+        let ui = Ui::build(app.app(), root.clone(), watch::load(&root), store);
+        app.render();
+        Test { app, ui, folder }
+    }
+
+    impl Test {
+        fn screen(&self) -> String {
+            self.app.render().text()
+        }
+
+        fn press(&self, keys: &str) {
+            for key in keys.split(' ') {
+                self.app.press(key);
+                self.app.render();
+            }
+        }
+
+        fn expect(&self, text: &str) {
+            let screen = self.screen();
+            assert!(screen.contains(text), "“{text}” is not in\n{screen}");
+        }
+
+        fn answered(&self) {
+            assert!(self.app.wait_until(Duration::from_secs(10), || !matches!(self.ui.run(), Run::Sending { .. })));
+        }
+    }
+
+    #[test]
+    fn sends_and_opens_every_tab() {
+        let test = start("tabs", 130);
+        for (key, text) in [("4", "Nothing yet"), ("2", "Nothing yet"), ("3", "Accept: application/json")] {
+            test.press(key);
+            test.expect(text);
+        }
+        test.press("enter");
+        test.expect("Sending");
+        test.answered();
+        test.expect("200 OK");
+        test.expect("\"name\": \"Star\"");
+        test.press("tab");
+        test.expect("X-Test: yes");
+        test.press("tab");
+        test.expect("/json/7");
+        test.press("tab");
+        test.expect("127.0.0.1");
+        test.press("shift+tab");
+        assert_eq!(test.ui.shown_tab(), Tab::Request);
+    }
+
+    #[test]
+    fn cancels() {
+        let test = start("cancel", 130);
+        test.press("j enter escape");
+        test.expect("Not sent yet");
+        test.expect("Canceled");
+    }
+
+    #[test]
+    fn moves_searches_and_never_types_into_the_view() {
+        let test = start("viewer", 130);
+        test.press("3");
+        let before = test.ui.viewer.cursor();
+        assert_eq!(before, (0, 0));
+        test.press("j w w l h");
+        assert_eq!(test.ui.viewer.cursor(), (1, 8));
+        test.press("/");
+        test.app.type_text("json");
+        test.press("enter");
+        test.expect("2 of 2");
+        assert_eq!(test.ui.viewer.cursor(), (1, 20));
+        test.press("n");
+        assert_eq!(test.ui.viewer.cursor().0, 0);
+        let text = test.screen();
+        test.press("x d p u ctrl+w ctrl+k backspace delete");
+        test.app.paste("pasted");
+        assert_eq!(test.screen(), text);
+        test.press("g V j");
+        assert!(test.ui.viewer.is_selecting());
+        test.press("escape escape escape");
+        assert!(test.ui.pane.get() == Pane::List);
+    }
+
+    #[test]
+    fn asks_for_missing_variables_then_sends() {
+        let test = start("variables", 130);
+        test.press("G enter");
+        test.expect("Variables in local");
+        test.expect("not set");
+        test.app.type_text("Rex");
+        test.press("enter");
+        test.answered();
+        test.expect("{\"name\": \"Rex\"}");
+
+        // It is stored outside of the project, and only for this environment.
+        let stored = fs::read_to_string(test.folder.join("state/values.yaml")).unwrap();
+        assert!(stored.contains("name: \"Rex\"") && !stored.contains("domain"), "{stored}");
+        assert!(!fs::read_to_string(test.folder.join("project/other.http")).unwrap().contains("Rex"));
+
+        // Back to nothing.
+        test.press("s tab");
+        test.expect("changed");
+        test.press("ctrl+r enter 3");
+        test.expect("{{name}}");
+        assert!(!fs::read_to_string(test.folder.join("state/values.yaml")).unwrap().contains("Rex"));
+    }
+
+    #[test]
+    fn switches_environment() {
+        let test = start("environment", 130);
+        test.press("E down enter");
+        test.expect("http://stage/json/7");
+        assert_eq!(fs::read_to_string(test.folder.join("state/environment")).unwrap(), "stage");
+    }
+
+    #[test]
+    fn reloads_and_keeps_responses() {
+        let test = start("reload", 130);
+        test.press("enter");
+        test.answered();
+        watch::start(test.folder.join("project"), test.app.app().proxy());
+        let file = test.folder.join("project/api/horses.http");
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("### Brand new\nGET http://x/\n\n{}", text.replace("Slow one", "Renamed"))).unwrap();
+        let shows = |text: &str| {
+            assert!(test.app.wait_until(Duration::from_secs(10), || test.app.render().text().contains(text)), "{text}");
+        };
+        shows("Renamed");
+        test.expect("Brand new");
+        test.expect("200 OK");
+        assert_eq!(test.ui.entry().unwrap().request.name, "Show horse");
+        fs::write(test.folder.join("project/added.http"), "### Added later\nGET http://x/\n").unwrap();
+        shows("Added later");
+        fs::write(test.folder.join("project").join(crate::env::FILE), "local: [").unwrap();
+        shows("httpick.env.yaml:");
+        assert_eq!(test.ui.store.borrow().environment, "local");
+    }
+
+    #[test]
+    fn filters_and_selects() {
+        let test = start("filter", 130);
+        test.press("/");
+        test.app.type_text("post create");
+        assert!(!test.screen().contains("Slow one"));
+        test.press("escape J");
+        assert_eq!(test.ui.entry().unwrap().request.file, "other.http");
+        test.press("K");
+        assert_eq!(test.ui.entry().unwrap().request.name, "Show horse");
+        let row = test.screen().lines().position(|line| line.contains("Slow one")).unwrap();
+        test.app.click(12, row as u16);
+        assert_eq!(test.ui.entry().unwrap().request.name, "Slow one");
+        test.press("/");
+        test.app.type_text("nothing like this");
+        test.expect("No request matches");
+        test.press("enter enter i j c y s 1 2 3 4 tab V y");
+    }
+
+    #[test]
+    fn shows_one_pane_when_narrow() {
+        let test = start("narrow", 70);
+        assert!(!test.screen().contains("Not sent yet"));
+        test.press("tab");
+        test.expect("Not sent yet");
+    }
+
+    #[test]
+    fn opens_the_editor_at_the_cursor() {
+        assert_eq!(editor_place("/usr/bin/nvim -u NONE", 3, 5), "+call cursor(3,5)");
+        assert_eq!(editor_place("nano", 3, 5), "+3");
+    }
+
+    #[test]
+    fn phase_strip_fills_its_width() {
+        for phases in
+            [[0.0, 4.0, 11.0, 23.0, 96.0, 2.0], [0.0, 0.0, 0.0, 0.0, 5.0, 0.0], [0.1, 0.1, 0.1, 0.1, 9000.0, 0.1]]
+        {
+            assert_eq!(phase_cells(phases, 80).iter().sum::<u32>(), 80);
+        }
+    }
+}

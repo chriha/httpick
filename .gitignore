@@ -1,0 +1,11 @@
+/target
+/vendor
+.DS_Store
+
+# Environments hold real credentials. Only the example belongs in Git.
+httpick.env.yaml
+http-client.env.json
+http-client.private.env.json
+
+# Local request files to try things with
+/.http-test-files/

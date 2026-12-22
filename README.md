@@ -1,0 +1,90 @@
+# httpick
+
+A terminal interface for the `.http` files in your repository. It lists every request it finds, sends them, shows
+everything about the response, and reloads when a file changes.
+
+![httpick with a list of requests on the left and a JSON response on the right](docs/screenshot.png)
+
+## Install
+
+You need Rust 1.90 or newer, `curl`, and `unzip`, on macOS or Linux.
+
+```sh
+git clone https://github.com/chriha/httpick
+cd httpick
+./scripts/fetch-opentui.sh
+cargo install --path .
+```
+
+The script downloads the native part of [OpenTUI](https://github.com/anomalyco/opentui), which draws the interface.
+
+## Use
+
+```sh
+httpick              # the repository you are in
+httpick path/to/api  # only this folder
+httpick init         # set up an environment file
+```
+
+Press `?` for all keys. The important ones:
+
+| Key | |
+| --- | --- |
+| `enter` | Send the request |
+| `s` | Set the variables of this request |
+| `E` | Switch environment |
+| `i` | Edit the request in `$VISUAL` or `$EDITOR`, or else Vim, at the cursor |
+| `tab`, `1` to `4` | Body, Headers, Request, Timing |
+| `c` | Copy as cURL |
+| `/` | Filter the list, or search the text |
+| `esc` | Cancel, clear, or go back to the list |
+
+The response and the request have a cursor that moves as in Vim: `h j k l w b e 0 $ g G`. Select with `v` or `V` and
+copy with `y`. `Y` copies everything.
+
+## Variables
+
+A request can hold placeholders such as `{{horse_id}}`. Their values come from, in this order:
+
+1. What you set with `s`. This is kept for each project and environment, **outside of your repository**, in
+   `~/.local/state/httpick` (or `$XDG_STATE_HOME/httpick`).
+2. `@horse_id = 7` lines in the `.http` file.
+3. `httpick.env.yaml`.
+
+If a value is missing, httpick asks for it before it sends the request.
+
+`{{$uuid}}`, `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$randomInt}}`, and `{{$env.NAME}}` always work.
+
+### httpick.env.yaml
+
+One file at the root of the project holds all environments:
+
+```yaml
+shared:                # for every environment
+  horse_id: 7
+
+local:
+  domain: http://localhost:8000
+  token: secret
+  providers/acme:      # only for requests in this folder
+    token: other-secret
+
+stage:
+  domain: https://stage.example.com
+```
+
+`httpick init` creates it, has Git ignore it, and writes an `httpick.env.yaml.example` with the names but no values.
+Commit the example. If the project has `http-client.env.json` files, as JetBrains IDEs use, their values are taken over.
+
+## What works in .http files
+
+Requests separated by `###`, names, headers, bodies, bodies from a file (`< ./body.json`), URLs over several lines,
+`@name = value`, and the comments `# @name`, `# @no-redirect`, `# @insecure`, and `# @timeout`.
+
+Not yet: scripts (`< {% %}` and `> {% %}` are skipped, and httpick says so), cookies kept between requests, WebSocket,
+gRPC, and GraphQL requests.
+
+## License
+
+[MIT](LICENSE). A built `httpick` also contains OpenTUI and the libraries in it, among them FFmpeg under the LGPL 2.1.
+Their licenses are in `vendor/opentui-native` after you run the script. Include them if you pass on a build.
