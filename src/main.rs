@@ -2,6 +2,7 @@ mod curl;
 mod env;
 mod http;
 mod json;
+mod pipe;
 mod run;
 mod send;
 mod theme;

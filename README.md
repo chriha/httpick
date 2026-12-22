@@ -42,6 +42,7 @@ Press `?` for all keys. The important ones:
 | `tab`, `1` to `4` | Body, Headers, Request, Timing |
 | `<`, `>` | Go through the last 10 responses of the request |
 | `d` | Show what changed since the response before |
+| `\|` | Run the response through a command, such as `jq .items` |
 | `c` | Copy as cURL |
 | `/` | Filter the list, or search the text |
 | `esc` | Cancel, clear, or go back to the list |

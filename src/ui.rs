@@ -3,6 +3,7 @@
 use crate::curl;
 use crate::env::{Found, Source, Store};
 use crate::http::{self, Request};
+use crate::pipe;
 use crate::send::{self, Filled, PHASES, Response};
 use crate::theme::{method_color, status_color};
 use crate::viewer::{Outcome, Viewer};
@@ -38,6 +39,7 @@ const KEYS: &[(&str, &str)] = &[
     ("esc", "Cancel, clear, or go back to the requests"),
     ("< >", "Older or newer response"),
     ("paste", "Add a curl command as a request"),
+    ("|", "Run the response through a command, such as jq"),
     ("d", "Compare the response with the one before it"),
     ("c", "Copy the request as cURL"),
     ("z", "Hide or show the requests"),
@@ -102,6 +104,20 @@ struct Finished {
     /// Tells this run from an earlier, canceled one.
     cancel: Arc<AtomicBool>,
     result: Result<Shown, String>,
+}
+
+/// The shown response, run through a command.
+struct Piped {
+    command: String,
+    cancel: Arc<AtomicBool>,
+    /// `None` while it runs.
+    result: Option<Result<String, String>>,
+}
+
+/// What the command's thread reports.
+struct PipeEnded {
+    cancel: Arc<AtomicBool>,
+    result: Result<String, String>,
 }
 
 /// A request in the list. It keeps its id, and so its response, when its file changes.
@@ -219,6 +235,7 @@ pub struct Ui {
     back: Cell<usize>,
     /// Body shows what changed since the response before.
     comparing: Cell<bool>,
+    piped: RefCell<Option<Piped>>,
     pane: Cell<Pane>,
     zoomed: Cell<bool>,
     editing: Cell<bool>,
@@ -254,6 +271,8 @@ pub struct Ui {
     search_row: View,
     search: Input,
     search_count: Text,
+    prompt_row: View,
+    prompt: Input,
     editor: View,
     environment_name: Text,
     hints: Text,
@@ -289,6 +308,7 @@ impl Ui {
             tab: Cell::new(Tab::Body),
             back: Cell::new(0),
             comparing: Cell::new(false),
+            piped: RefCell::default(),
             pane: Cell::new(Pane::List),
             zoomed: Cell::new(false),
             editing: Cell::new(false),
@@ -318,6 +338,8 @@ impl Ui {
             search_row: View::new(app).row().shrink(0.0).visible(false),
             search: input("Search"),
             search_count: text("").fg(theme.muted),
+            prompt_row: View::new(app).row().shrink(0.0).visible(false),
+            prompt: input("Command that reads the body, such as jq .items"),
             syntax,
             editor: View::new(app).grow(1.0).visible(false),
             environment_name: text(""),
@@ -347,6 +369,7 @@ impl Ui {
             tabs.add(tab);
         }
         self.search_row.add(&Text::new(app, "/").fg(theme.accent).width(2)).add(&self.search).add(&self.search_count);
+        self.prompt_row.add(&Text::new(app, "|").fg(theme.accent).width(2)).add(&self.prompt);
         self.main
             .add(&line().gap(2).margin_edge(Edge::Top, 1).child(&self.title).child(&self.location.clone().shrink(0.0)))
             .add(&self.url.clone().shrink(0.0).max_height(3).margin_edge(Edge::Bottom, 1))
@@ -354,7 +377,8 @@ impl Ui {
             .add(&self.strip.clone().shrink(0.0).margin_edge(Edge::Bottom, 1))
             .add(&tabs)
             .add(&self.viewer.view)
-            .add(&self.search_row);
+            .add(&self.search_row)
+            .add(&self.prompt_row);
         let startup = View::new(app)
             .width(Length::percent(100.0))
             .max_width(72)
@@ -413,6 +437,16 @@ impl Ui {
         let ui = self.clone();
         self.app.on_message(move |_, finished: &Finished| ui.finish(finished));
         let ui = self.clone();
+        self.app.on_message(move |_, ended: &PipeEnded| {
+            if let Some(piped) = &mut *ui.piped.borrow_mut() {
+                if !Arc::ptr_eq(&piped.cancel, &ended.cancel) {
+                    return;
+                }
+                piped.result = Some(ended.result.clone());
+            }
+            ui.show_content();
+        });
+        let ui = self.clone();
         self.app.on_paste(move |_, text| ui.paste(text));
         let ui = self.clone();
         self.app.on_resize(move |_, _, _| ui.arrange());
@@ -435,7 +469,13 @@ impl Ui {
         }
         // A click moves focus on its own; follow it.
         let ui = self.clone();
-        self.viewer.on_focus(move || ui.follow_focus(Pane::Content));
+        self.viewer.on_focus(move || {
+            // The news may come late, when the prompt has the focus already.
+            if !ui.prompt.is_focused() {
+                ui.prompt_row.visible(false);
+            }
+            ui.follow_focus(Pane::Content);
+        });
         let ui = self.clone();
         self.list.on_focus(move |_, focused| {
             if focused {
@@ -540,16 +580,58 @@ impl Ui {
         if to == back {
             return self.toast(if older { "There is no older response" } else { "This is the latest" });
         }
+        self.unpipe();
         self.back.set(to);
         self.show_status();
         self.show_content();
     }
 
     fn compare(&self) {
+        self.unpipe();
         self.comparing.set(!self.comparing.get());
         self.tab.set(Tab::Body);
         self.show_status();
         self.show_content();
+    }
+
+    /// Asks for a command to run the response through.
+    fn ask_for_command(self: &Rc<Self>) {
+        if !matches!(self.run(), Run::Done(_)) {
+            return self.toast("There is no response yet");
+        }
+        self.set_pane(Pane::Content);
+        self.prompt_row.visible(true);
+        self.prompt.focus();
+        self.show_focus();
+    }
+
+    fn pipe(self: &Rc<Self>) {
+        let command = self.prompt.value();
+        self.unpipe();
+        self.tab.set(Tab::Body);
+        self.set_pane(Pane::Content);
+        if let Run::Done(shown) = self.run()
+            && !command.trim().is_empty()
+        {
+            let cancel = Arc::new(AtomicBool::new(false));
+            *self.piped.borrow_mut() = Some(Piped { command: command.clone(), cancel: cancel.clone(), result: None });
+            let (proxy, folder) = (self.app.proxy(), self.root.clone());
+            std::thread::spawn(move || {
+                let result = pipe::run(&command, &folder, &shown.response.body, &cancel);
+                let _ = proxy.send(PipeEnded { cancel, result });
+            });
+        }
+        self.show_status();
+        self.show_content();
+    }
+
+    /// Goes back to the response itself. Returns whether it was run through a command.
+    fn unpipe(&self) -> bool {
+        let piped = self.piped.take();
+        if let Some(piped) = &piped {
+            piped.cancel.store(true, Ordering::Relaxed);
+        }
+        piped.is_some()
     }
 
     /// The latest response to a request in this environment.
@@ -633,6 +715,15 @@ impl Ui {
             }
             return true;
         }
+        if self.prompt.is_focused() {
+            match key.code {
+                KeyCode::Escape => self.set_pane(Pane::Content),
+                KeyCode::Enter => self.pipe(),
+                KeyCode::Tab | KeyCode::BackTab => {}
+                _ => return false,
+            }
+            return true;
+        }
         let content = self.pane.get() == Pane::Content;
         if key.matches("ctrl+d") || key.matches("ctrl+u") {
             self.viewer.page(key.matches("ctrl+d"));
@@ -663,6 +754,7 @@ impl Ui {
             KeyCode::Char('<') => self.step_answer(true),
             KeyCode::Char('>') => self.step_answer(false),
             KeyCode::Char('d') => self.compare(),
+            KeyCode::Char('|') => self.ask_for_command(),
             KeyCode::Char('?') => self.show_keys(),
             KeyCode::Char('q') => self.app.quit(),
             KeyCode::PageDown | KeyCode::PageUp => self.viewer.page(key.code == KeyCode::PageDown),
@@ -714,6 +806,9 @@ impl Ui {
             self.clear_filter();
         } else if self.viewer.clear() {
             self.show_search();
+        } else if self.unpipe() {
+            self.show_status();
+            self.show_content();
         } else {
             self.set_pane(Pane::List);
         }
@@ -796,6 +891,7 @@ impl Ui {
     }
 
     fn select(&self, id: Option<u64>) {
+        self.unpipe();
         self.selected.set(id);
         self.back.set(0);
         self.show_rows();
@@ -914,13 +1010,17 @@ impl Ui {
                     }
                     _ => String::new(),
                 };
-                let comparing = if self.comparing.get() { "   changes" } else { "" };
+                let instead = match &*self.piped.borrow() {
+                    Some(piped) => format!("   | {}", piped.command),
+                    None if self.comparing.get() => "   changes".into(),
+                    None => String::new(),
+                };
                 self.status.set_text([
                     format!("{} {}", response.status, response.reason).fg(status_color(&theme, response.status)).bold(),
                     format!("   {}", milliseconds(response.total())).into(),
                     format!("   {}", size(response.body.len() as u64)).into(),
                     which.fg(theme.accent),
-                    comparing.fg(theme.accent),
+                    instead.fg(theme.accent),
                     format!("   {}", response.header("content-type").unwrap_or_default()).fg(theme.muted),
                     if skipped { "   script not run" } else { "" }.fg(theme.warning),
                 ])
@@ -980,6 +1080,17 @@ impl Ui {
             (_, Run::Unsent) => note("Nothing yet. Press enter to send the request.".into()),
             (_, Run::Sending { .. }) => note("Waiting for the response.".into()),
             (_, Run::Failed(message)) => self.viewer.show(message, None, Vec::new(), None),
+            (Tab::Body, Run::Done(_)) if self.piped.borrow().is_some() => {
+                match self.piped.borrow().as_ref().and_then(|piped| piped.result.as_ref()) {
+                    None => note("The command is running. Press esc to stop it.".into()),
+                    Some(Ok(text)) if text.is_empty() => note("The command wrote nothing.".into()),
+                    Some(Ok(text)) => {
+                        let json = text.starts_with(['{', '[']).then_some("json");
+                        self.viewer.show(text.clone(), json, Vec::new(), Some(1));
+                    }
+                    Some(Err(message)) => self.viewer.show(message.clone(), None, Vec::new(), None),
+                }
+            }
             (Tab::Body, Run::Done(shown)) if self.comparing.get() => {
                 let before = self.entry().and_then(|entry| {
                     let (at, _) = self.answer_position()?;
@@ -1143,6 +1254,7 @@ impl Ui {
             Pane::List => self.list.focus(),
             Pane::Content => self.viewer.focus(),
         }
+        self.prompt_row.visible(false);
         self.show_search();
         self.show_focus();
     }
@@ -1168,6 +1280,8 @@ impl Ui {
             &[("enter", "Keep filter"), ("esc", "Clear"), ("↑↓", "Move")]
         } else if self.search.is_focused() {
             &[("enter", "Keep"), ("esc", "Clear")]
+        } else if self.prompt.is_focused() {
+            &[("enter", "Run"), ("esc", "Cancel")]
         } else if self.pane.get() == Pane::Content {
             &[
                 ("esc", "Requests"),
@@ -1359,6 +1473,7 @@ impl Ui {
         }
         self.show_rows();
         if self.selected.get() == Some(entry.id) {
+            self.unpipe();
             self.back.set(0);
             // Whoever sends from the request wants to see the answer.
             if answered && self.tab.get() == Tab::Request {
@@ -2178,6 +2293,36 @@ mod tests {
         test.press("escape /");
         test.app.paste("curl http://x/");
         assert!(test.ui.overlay.borrow().is_none());
+    }
+
+    #[test]
+    fn runs_responses_through_commands() {
+        let test = start("pipe", 130);
+        test.press("|");
+        test.expect("There is no response yet");
+        test.press("enter");
+        test.answered();
+        let ended = || test.ui.piped.borrow().as_ref().is_some_and(|piped| piped.result.is_some());
+        test.press("|");
+        test.app.type_text("tr a-z A-Z");
+        test.press("enter");
+        assert!(test.app.wait_until(Duration::from_secs(10), ended));
+        test.expect("| tr a-z A-Z");
+        test.expect("\"NAME\":\"STAR\"");
+        test.press("escape");
+        test.expect("\"name\": \"Star\"");
+
+        // The last command is still there to change.
+        test.press("|");
+        test.app.type_text("; exit 4");
+        test.press("enter");
+        assert!(test.app.wait_until(Duration::from_secs(10), ended));
+        test.expect("exit status: 4");
+        // Another response is not run through anything.
+        test.press("enter");
+        assert!(test.ui.piped.borrow().is_none());
+        test.answered();
+        test.expect("\"name\": \"Star\"");
     }
 
     #[test]
