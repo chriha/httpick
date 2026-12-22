@@ -43,6 +43,7 @@ Press `?` for all keys. The important ones:
 | `<`, `>` | Go through the last 10 responses of the request |
 | `d` | Show what changed since the response before |
 | `\|` | Run the response through a command, such as `jq .items` |
+| `o`, `S` | Open the response in the editor, or save it to a file |
 | `c` | Copy as cURL |
 | `/` | Filter the list, or search the text |
 | `esc` | Cancel, clear, or go back to the list |

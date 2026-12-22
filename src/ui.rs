@@ -12,7 +12,7 @@ use opentui::input::KeyEventKind;
 use opentui::prelude::*;
 use opentui::syntax::{SyntaxTheme, highlight};
 use std::cell::{Cell, RefCell};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -40,6 +40,8 @@ const KEYS: &[(&str, &str)] = &[
     ("< >", "Older or newer response"),
     ("paste", "Add a curl command as a request"),
     ("|", "Run the response through a command, such as jq"),
+    ("o", "Open the response in the editor"),
+    ("S", "Save the response to a file"),
     ("d", "Compare the response with the one before it"),
     ("c", "Copy the request as cURL"),
     ("z", "Hide or show the requests"),
@@ -104,6 +106,13 @@ struct Finished {
     /// Tells this run from an earlier, canceled one.
     cancel: Arc<AtomicBool>,
     result: Result<Shown, String>,
+}
+
+/// What the line below the response asks for.
+#[derive(Clone, Copy, PartialEq)]
+enum Prompt {
+    Command,
+    File,
 }
 
 /// The shown response, run through a command.
@@ -272,7 +281,13 @@ pub struct Ui {
     search: Input,
     search_count: Text,
     prompt_row: View,
+    prompt_label: Text,
     prompt: Input,
+    asking: Cell<Prompt>,
+    /// The last command, to change it or use it again.
+    command: RefCell<String>,
+    /// Holds the response while it is open in the editor.
+    opened: RefCell<Option<send::Folder>>,
     editor: View,
     environment_name: Text,
     hints: Text,
@@ -339,7 +354,11 @@ impl Ui {
             search: input("Search"),
             search_count: text("").fg(theme.muted),
             prompt_row: View::new(app).row().shrink(0.0).visible(false),
-            prompt: input("Command that reads the body, such as jq .items"),
+            prompt_label: text("").fg(theme.accent),
+            prompt: input(""),
+            asking: Cell::new(Prompt::Command),
+            command: RefCell::default(),
+            opened: RefCell::default(),
             syntax,
             editor: View::new(app).grow(1.0).visible(false),
             environment_name: text(""),
@@ -369,7 +388,7 @@ impl Ui {
             tabs.add(tab);
         }
         self.search_row.add(&Text::new(app, "/").fg(theme.accent).width(2)).add(&self.search).add(&self.search_count);
-        self.prompt_row.add(&Text::new(app, "|").fg(theme.accent).width(2)).add(&self.prompt);
+        self.prompt_row.gap(1).add(&self.prompt_label.clone().shrink(0.0)).add(&self.prompt);
         self.main
             .add(&line().gap(2).margin_edge(Edge::Top, 1).child(&self.title).child(&self.location.clone().shrink(0.0)))
             .add(&self.url.clone().shrink(0.0).max_height(3).margin_edge(Edge::Bottom, 1))
@@ -594,12 +613,17 @@ impl Ui {
         self.show_content();
     }
 
-    /// Asks for a command to run the response through.
-    fn ask_for_command(self: &Rc<Self>) {
-        if !matches!(self.run(), Run::Done(_)) {
-            return self.toast("There is no response yet");
-        }
+    /// Asks for a command to run the response through, or for a file to save it to.
+    fn ask(self: &Rc<Self>, prompt: Prompt) {
+        let Run::Done(shown) = self.run() else { return self.toast("There is no response yet") };
         self.set_pane(Pane::Content);
+        self.asking.set(prompt);
+        let (label, value) = match prompt {
+            Prompt::Command => ("|", self.command.borrow().clone()),
+            Prompt::File => ("Save to", shown.response.file_name()),
+        };
+        self.prompt_label.set_text(label);
+        self.prompt.set_value(value);
         self.prompt_row.visible(true);
         self.prompt.focus();
         self.show_focus();
@@ -607,6 +631,7 @@ impl Ui {
 
     fn pipe(self: &Rc<Self>) {
         let command = self.prompt.value();
+        self.command.borrow_mut().clone_from(&command);
         self.unpipe();
         self.tab.set(Tab::Body);
         self.set_pane(Pane::Content);
@@ -623,6 +648,52 @@ impl Ui {
         }
         self.show_status();
         self.show_content();
+    }
+
+    /// Saves the body as it was sent. Paths start at the project's folder.
+    fn save_response(self: &Rc<Self>) {
+        let name = self.prompt.value();
+        self.set_pane(Pane::Content);
+        let (name, Run::Done(shown)) = (name.trim(), self.run()) else { return };
+        if name.is_empty() {
+            return;
+        }
+        let path = match (name.strip_prefix("~/"), std::env::var_os("HOME")) {
+            (Some(rest), Some(home)) => Path::new(&home).join(rest),
+            _ => self.root.join(name),
+        };
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path);
+        match file.and_then(|mut file| file.write_all(&shown.response.body)) {
+            Ok(()) => self.toast(&format!("Saved to {}", path.display())),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                self.toast(&format!("Not saved: {name} already exists"));
+            }
+            Err(error) => self.toast(&format!("Could not save to {name}: {error}")),
+        }
+    }
+
+    /// Opens what Body shows in the user's editor, as a copy that goes away when the editor closes.
+    fn open_response(self: &Rc<Self>) {
+        let Run::Done(shown) = self.run() else { return self.toast("There is no response yet") };
+        let piped = match self.piped.borrow().as_ref() {
+            Some(Piped { result: Some(Ok(text)), .. }) => Some(text.clone()),
+            _ => None,
+        };
+        let Some(text) = piped.or_else(|| shown.text.clone()) else {
+            return self.toast("The body is not text. Press S to save it.");
+        };
+        match self.write_copy(&shown.response.file_name(), &text) {
+            Ok(path) => self.open_editor(&path, 1, 1),
+            Err(error) => self.toast(&format!("Could not open the response: {error}")),
+        }
+    }
+
+    fn write_copy(&self, name: &str, text: &str) -> std::io::Result<PathBuf> {
+        let folder = send::Folder::new()?;
+        let path = folder.0.join(name);
+        std::fs::write(&path, text)?;
+        *self.opened.borrow_mut() = Some(folder);
+        Ok(path)
     }
 
     /// Goes back to the response itself. Returns whether it was run through a command.
@@ -718,6 +789,7 @@ impl Ui {
         if self.prompt.is_focused() {
             match key.code {
                 KeyCode::Escape => self.set_pane(Pane::Content),
+                KeyCode::Enter if self.asking.get() == Prompt::File => self.save_response(),
                 KeyCode::Enter => self.pipe(),
                 KeyCode::Tab | KeyCode::BackTab => {}
                 _ => return false,
@@ -754,7 +826,9 @@ impl Ui {
             KeyCode::Char('<') => self.step_answer(true),
             KeyCode::Char('>') => self.step_answer(false),
             KeyCode::Char('d') => self.compare(),
-            KeyCode::Char('|') => self.ask_for_command(),
+            KeyCode::Char('|') => self.ask(Prompt::Command),
+            KeyCode::Char('S') => self.ask(Prompt::File),
+            KeyCode::Char('o') => self.open_response(),
             KeyCode::Char('?') => self.show_keys(),
             KeyCode::Char('q') => self.app.quit(),
             KeyCode::PageDown | KeyCode::PageUp => self.viewer.page(key.code == KeyCode::PageDown),
@@ -1281,7 +1355,7 @@ impl Ui {
         } else if self.search.is_focused() {
             &[("enter", "Keep"), ("esc", "Clear")]
         } else if self.prompt.is_focused() {
-            &[("enter", "Run"), ("esc", "Cancel")]
+            &[("enter", if self.asking.get() == Prompt::File { "Save" } else { "Run" }), ("esc", "Cancel")]
         } else if self.pane.get() == Pane::Content {
             &[
                 ("esc", "Requests"),
@@ -1574,15 +1648,16 @@ impl Ui {
             (line, column) = self.viewer.cursor();
             column = self.filled.borrow().get(line).map_or(0, |filled| filled.source_of(column));
         }
+        self.open_editor(&Path::new(".").join(&request.file), request.first_line + line, column + 1);
+    }
+
+    fn open_editor(self: &Rc<Self>, path: &Path, line: usize, column: usize) {
         let mut editor = ["VISUAL", "EDITOR"].iter().filter_map(|name| std::env::var(name).ok());
         let editor = editor.find(|name| !name.trim().is_empty()).unwrap_or("vim".into());
-        let place = editor_place(&editor, request.first_line + line, column + 1);
+        let place = editor_place(&editor, line, column);
         // The variables may carry arguments, so a shell splits them, as Git does.
         let mut command = Command::new("sh");
-        command
-            .args(["-c", &format!(r#"exec {editor} "$@""#), "sh", &place])
-            .arg(Path::new(".").join(&request.file))
-            .current_dir(&self.root);
+        command.args(["-c", &format!(r#"exec {editor} "$@""#), "sh", &place]).arg(path).current_dir(&self.root);
         let terminal = TerminalView::new(&self.app).grow(1.0);
         let ui = self.clone();
         terminal.on_exit(move |_, status| {
@@ -1616,6 +1691,7 @@ impl Ui {
     fn close_editor(&self) {
         self.editing.set(false);
         self.editor.clear();
+        self.opened.take();
         self.set_focusable(true);
         self.set_pane(self.pane.get());
     }
@@ -2323,6 +2399,30 @@ mod tests {
         assert!(test.ui.piped.borrow().is_none());
         test.answered();
         test.expect("\"name\": \"Star\"");
+    }
+
+    #[test]
+    fn saves_and_opens_responses() {
+        let test = start("save", 130);
+        test.press("S");
+        test.expect("There is no response yet");
+        test.press("enter");
+        test.answered();
+        test.press("S");
+        test.expect("Save to");
+        test.press("enter");
+        let saved = test.folder.join("project/response.json");
+        assert!(fs::read_to_string(&saved).unwrap().starts_with("{\"id\":1,"));
+        fs::write(&saved, "mine").unwrap();
+        test.press("S enter");
+        test.expect("Not saved: response.json already exists");
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "mine");
+
+        // The copy is there while the editor is open, and gone after.
+        let copy = test.ui.write_copy("response.json", "text").unwrap();
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "text");
+        test.ui.close_editor();
+        assert!(!copy.exists());
     }
 
     #[test]

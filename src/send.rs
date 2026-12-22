@@ -57,6 +57,21 @@ impl Response {
         Some(if self.is_json() { pretty(&text) } else { text })
     }
 
+    /// What to call a file with the body in it.
+    pub fn file_name(&self) -> String {
+        let kind = self.header("content-type").unwrap_or_default().to_lowercase();
+        let endings =
+            ["json", "html", "xml", "csv", "javascript", "css", "png", "jpeg", "gif", "webp", "svg", "pdf", "zip"];
+        // `image/svg+xml` is both, and the more specific one is what it is.
+        let ending = match endings.iter().rev().find(|ending| kind.contains(**ending)) {
+            Some(&"javascript") => "js",
+            Some(ending) => ending,
+            None if kind.starts_with("text/") => "txt",
+            None => "bin",
+        };
+        format!("response.{ending}")
+    }
+
     /// What `{{name.response.…}}` asks for: `body`, `body.*`, `body.$.path`, or `headers.Name`.
     pub fn pick(&self, what: &str) -> Option<String> {
         match what.split_once('.') {
@@ -365,10 +380,10 @@ const WRITE_OUT: &str = "%{time_redirect}\n%{time_namelookup}\n%{time_connect}\n
     %{url_effective}";
 
 /// A folder only the user can open, removed when dropped.
-struct Folder(PathBuf);
+pub struct Folder(pub PathBuf);
 
 impl Folder {
-    fn new() -> std::io::Result<Self> {
+    pub fn new() -> std::io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let unique = RandomState::new().build_hasher().finish();
         let name = format!("httpick-{}-{}-{unique:x}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
@@ -723,6 +738,13 @@ pub mod tests {
         assert_eq!(response.pick("headers.location").as_deref(), Some("/new"));
         assert_eq!(response.pick("body.*"), response.pick("body"));
         assert_eq!(response.pick("body.$.none"), None);
+        let named = |kind: &str| {
+            Response { headers: vec![("content-type".into(), kind.into())], ..Response::default() }.file_name()
+        };
+        assert_eq!(
+            ["application/problem+json", "image/svg+xml", "text/plain; charset=utf-8", ""].map(named),
+            ["response.json", "response.svg", "response.txt", "response.bin"]
+        );
         let find = |name: &str| match reference(name) {
             Some((_, what)) => response.pick(what),
             None => Some("top secret".into()),
