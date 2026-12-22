@@ -7,16 +7,18 @@ everything about the response, and reloads when a file changes.
 
 ## Install
 
-You need Rust 1.90 or newer, `curl`, and `unzip`, on macOS or Linux.
+You need Rust 1.90 or newer, `make`, `curl`, and `unzip`, on macOS or Linux.
 
 ```sh
 git clone https://github.com/chriha/httpick
 cd httpick
-./scripts/fetch-opentui.sh
-cargo install --path .
+make install
 ```
 
-The script downloads the native part of [OpenTUI](https://github.com/anomalyco/opentui), which draws the interface.
+This puts `httpick` in `~/.local/bin`, which must be on your `PATH`. For another place, use
+`make install PREFIX=/usr/local`. `make uninstall` removes it.
+
+The first run downloads the native part of [OpenTUI](https://github.com/anomalyco/opentui), which draws the interface.
 
 ## Use
 
@@ -87,4 +89,4 @@ gRPC, and GraphQL requests.
 ## License
 
 [MIT](LICENSE). A built `httpick` also contains OpenTUI and the libraries in it, among them FFmpeg under the LGPL 2.1.
-Their licenses are in `vendor/opentui-native` after you run the script. Include them if you pass on a build.
+Their licenses are in `vendor/opentui-native` after you run `make install`. Include them if you pass on a build.
