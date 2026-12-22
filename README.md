@@ -7,6 +7,16 @@ everything about the response, and reloads when a file changes.
 
 ## Install
 
+With [Homebrew](https://brew.sh), on macOS or Linux:
+
+```sh
+brew install chriha/httpick/httpick
+```
+
+`brew upgrade httpick` updates it.
+
+### From source
+
 You need Rust 1.90 or newer, `make`, `curl`, and `unzip`, on macOS or Linux.
 
 ```sh
@@ -147,4 +157,5 @@ GraphQL requests.
 ## License
 
 [MIT](LICENSE). A built `httpick` also contains OpenTUI and the libraries in it, among them FFmpeg under the LGPL 2.1.
-Their licenses are in `vendor/opentui-native` after you run `make install`. Include them if you pass on a build.
+Their licenses are in the `licenses` folder of each [release](https://github.com/chriha/httpick/releases), and in
+`vendor/opentui-native` after you run `make install`. Include them if you pass on a build.
