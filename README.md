@@ -40,6 +40,7 @@ Press `?` for all keys. The important ones:
 | `E` | Switch environment |
 | `i` | Edit the request in `$VISUAL` or `$EDITOR`, or else Vim, at the cursor |
 | `tab`, `1` to `4` | Body, Headers, Request, Timing |
+| `a` | Send the request again whenever it changes in its file |
 | `<`, `>` | Go through the last 10 responses of the request |
 | `d` | Show what changed since the response before |
 | `\|` | Run the response through a command, such as `jq .items` |
@@ -53,6 +54,9 @@ copy with `y`. `Y` copies everything.
 
 To add a request, paste a `curl` command, such as "Copy as cURL" in the browser's developer tools. httpick asks, then
 appends it to the file of the selected request.
+
+With `a`, httpick sends the request again as soon as you save a change to it or to its variables. It does not where a
+value is missing or the environment wants a confirmation, and it stops if the method or the environment changes.
 
 Responses are only kept in memory, and gone when you quit.
 

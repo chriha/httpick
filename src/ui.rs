@@ -37,6 +37,7 @@ const KEYS: &[(&str, &str)] = &[
     ("i", "Edit in Vim, at the cursor"),
     ("tab", "Next view, 1 to 4 pick one"),
     ("esc", "Cancel, clear, or go back to the requests"),
+    ("a", "Send again whenever the request changes in its file"),
     ("< >", "Older or newer response"),
     ("paste", "Add a curl command as a request"),
     ("|", "Run the response through a command, such as jq"),
@@ -106,6 +107,14 @@ struct Finished {
     /// Tells this run from an earlier, canceled one.
     cancel: Arc<AtomicBool>,
     result: Result<Shown, String>,
+}
+
+/// The request to send again whenever it changes. Ends when the environment or the method is another one, as that
+/// would do something nobody has seen yet.
+struct Resending {
+    id: u64,
+    environment: String,
+    method: String,
 }
 
 /// What the line below the response asks for.
@@ -252,6 +261,7 @@ pub struct Ui {
     reveal: Cell<bool>,
     overlay: RefCell<Option<Overlay>>,
     toast: Cell<Option<TimerId>>,
+    resending: RefCell<Option<Resending>>,
     /// A file whose last request was just added, to select it once it is read.
     added: RefCell<Option<String>>,
     /// Requests sent for others: each id with the one that waits for its response.
@@ -330,6 +340,7 @@ impl Ui {
             reveal: Cell::new(false),
             overlay: RefCell::default(),
             toast: Cell::new(None),
+            resending: RefCell::default(),
             added: RefCell::default(),
             waiting: RefCell::default(),
             spinner: RefCell::default(),
@@ -441,6 +452,7 @@ impl Ui {
                 return;
             }
             if *ui.project.borrow() != *project {
+                let before = ui.resent();
                 ui.load(project.clone());
                 if project.problem.is_none() {
                     ui.toast("Reloaded");
@@ -450,6 +462,9 @@ impl Ui {
                         ui.app.cancel_timer(timer);
                     }
                     ui.show_notice();
+                }
+                if ui.resent() != before {
+                    ui.resend();
                 }
             }
         });
@@ -823,6 +838,7 @@ impl Ui {
             KeyCode::Char('s') => self.set_variables(None, AfterSaving::Stay),
             KeyCode::Char('E') => self.pick_environment(),
             KeyCode::Char('c') => self.copy_curl(),
+            KeyCode::Char('a') => self.toggle_resending(),
             KeyCode::Char('<') => self.step_answer(true),
             KeyCode::Char('>') => self.step_answer(false),
             KeyCode::Char('d') => self.compare(),
@@ -1041,7 +1057,11 @@ impl Ui {
                 format!("{} ", request.method).fg(method_color(&theme, &request.method)).bold(),
                 request.title().bold(),
             ]);
-            self.location.set_text(format!("{}:{}", request.file, request.first_line));
+            let resends = self.resending.borrow().as_ref().is_some_and(|resending| resending.id == entry.id);
+            self.location.set_text([
+                if resends { "sends on change   " } else { "" }.fg(theme.accent),
+                format!("{}:{}", request.file, request.first_line).fg(theme.muted),
+            ]);
             let url = self.fill(request, &request.url);
             let mut spans = Vec::new();
             let mut at = 0;
@@ -1437,8 +1457,66 @@ impl Ui {
             // The app may be gone by now, and nobody waits for the answer then.
             let _ = proxy.send(Finished { id, cancel, result });
         });
-        if self.app.size().0 < NARROW {
+        let busy = self.editing.get() || self.overlay.borrow().is_some();
+        if self.app.size().0 < NARROW && !busy {
             self.set_pane(Pane::Content);
+        }
+    }
+
+    fn toggle_resending(self: &Rc<Self>) {
+        let Some(entry) = self.entry() else { return };
+        let on = self.resending.borrow().as_ref().is_none_or(|resending| resending.id != entry.id);
+        *self.resending.borrow_mut() = on.then(|| Resending {
+            id: entry.id,
+            environment: self.store.borrow().environment.clone(),
+            method: entry.request.method.clone(),
+        });
+        self.show_request();
+        self.toast(if on { "Sends again whenever this request changes" } else { "No longer sends on its own" });
+    }
+
+    fn resending_entry(&self) -> Option<Rc<Entry>> {
+        let id = self.resending.borrow().as_ref()?.id;
+        self.entries.borrow().iter().find(|entry| entry.id == id).cloned()
+    }
+
+    /// Everything that makes a difference to the server about the request that is sent on changes.
+    fn resent(&self) -> Option<String> {
+        let entry = self.resending_entry()?;
+        let request = &entry.request;
+        let settings = (&request.method, request.follow_redirects, request.insecure, request.timeout);
+        Some(format!("{settings:?} {}", self.fill(request, &request.sent_text()).text))
+    }
+
+    /// Sends the request again after a change. Opens no dialogs: the user is likely typing somewhere.
+    fn resend(self: &Rc<Self>) {
+        let entry = self.resending_entry();
+        let environment = self.store.borrow().environment.clone();
+        let same = |entry: &Rc<Entry>| {
+            let resending = self.resending.borrow();
+            resending.as_ref().is_some_and(|resending| {
+                resending.environment == environment && resending.method == entry.request.method
+            })
+        };
+        let Some(entry) = entry.filter(same) else {
+            self.resending.take();
+            self.show_request();
+            return self.toast("Not sent, and no longer sends on its own: it is another request now");
+        };
+        if !entry.request.only_reads() && self.project.borrow().environments.asks_first(&environment) {
+            return self.toast(&format!("Not sent on its own: {environment} wants a confirmation"));
+        }
+        if self.obstacle(&entry).is_some() {
+            return self.toast("Not sent on its own: a value is missing");
+        }
+        match self.prepare(&entry.request) {
+            Ok(prepared) => {
+                if let Run::Sending { cancel, .. } = &*entry.run.borrow() {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                self.deliver(&entry, prepared, environment);
+            }
+            Err(message) => self.fail(&entry, message),
         }
     }
 
@@ -2423,6 +2501,40 @@ mod tests {
         assert_eq!(fs::read_to_string(&copy).unwrap(), "text");
         test.ui.close_editor();
         assert!(!copy.exists());
+    }
+
+    #[test]
+    fn sends_again_when_the_request_changes() {
+        let test = start("resend", 130);
+        let file = test.folder.join("project/api/horses.http");
+        let text = fs::read_to_string(&file).unwrap();
+        let change = |text: &str| {
+            fs::write(&file, text).unwrap();
+            let loaded = || {
+                let entries = test.ui.entries.borrow();
+                let read = entries.iter().filter(|entry| entry.request.file == "api/horses.http");
+                let read: String = read.flat_map(|entry| entry.request.lines.clone()).collect();
+                text.lines().filter(|line| !line.starts_with("###")).all(|line| read.contains(line))
+            };
+            assert!(test.app.wait_until(Duration::from_secs(10), loaded));
+            test.answered();
+        };
+        let sent = || test.ui.entry().unwrap().answers.borrow().len();
+        test.press("a");
+        test.expect("sends on change");
+        assert_eq!(sent(), 0);
+        change(&text.replace("application/json", "text/plain"));
+        assert_eq!(sent(), 1);
+        // Neither a comment nor another request makes a difference.
+        change(&text.replace("Accept: application/json", "# note\nAccept: text/plain").replace("/slow", "/slower"));
+        assert_eq!(sent(), 1);
+        change(&text.replace("{{horse_id}}", "{{unknown}}"));
+        test.expect("a value is missing");
+        assert_eq!(sent(), 1);
+        change(&text.replace("GET {{domain}}/json", "DELETE {{domain}}/json"));
+        test.expect("no longer sends on its own");
+        change(&text);
+        assert_eq!(sent(), 1);
     }
 
     #[test]
