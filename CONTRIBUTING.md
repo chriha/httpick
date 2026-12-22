@@ -34,7 +34,14 @@ Never commit real tokens, hostnames, or customer data, not even in tests. Use `e
 
 ## Release
 
-`make release VERSION=0.2.0` on a clean `main` runs the checks, sets the version, tags it, pushes, and creates the
-release on GitHub. It needs [`gh`](https://cli.github.com).
+`make release VERSION=0.2.0` on a clean `main` runs the checks, sets the version, tags it, and pushes. It needs
+[`gh`](https://cli.github.com).
+
+The tag starts the release workflow. It builds httpick for macOS and Linux, creates the release on GitHub, and pushes
+the formula to the tap [chriha/homebrew-httpick](https://github.com/chriha/homebrew-httpick). If it fails halfway, run
+the failed jobs again.
+
+The push to the tap needs the secret `HOMEBREW_TAP_TOKEN` in this repository: a fine-grained personal access token with
+*Contents: read and write* on the tap only. Set it with `gh secret set HOMEBREW_TAP_TOKEN`.
 
 The website is `docs/index.html`. GitHub Pages serves it from `main`.

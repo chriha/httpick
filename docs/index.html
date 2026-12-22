@@ -103,6 +103,7 @@ dd { margin: 0; }
 @media (max-width: 40rem) {
   .shot { aspect-ratio: 1.088; object-fit: cover; object-position: 100% 0; }
   .stage .pick { right: -6rem; }
+  .install pre { padding-bottom: 4rem; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .stage .pick { animation: none; } }
 </style>
@@ -121,9 +122,7 @@ dd { margin: 0; }
     <div class="below">
       <p>httpick is a terminal interface for the <code>.http</code> files in your repository. It lists every request it finds, sends them, and reloads when a file changes.</p>
       <div class="install">
-        <pre id="commands">git clone https://github.com/chriha/httpick
-cd httpick
-make install</pre>
+        <pre id="commands">brew install chriha/httpick/httpick</pre>
         <button type="button" hidden>Copy</button>
       </div>
     </div>
@@ -212,12 +211,10 @@ Authorization: Bearer <span class="var">{{login.response.body.$.token}}</span></
       <div class="pair">
         <div>
           <h2>Install it, then open your repository</h2>
-          <p>You need macOS or Linux with Rust 1.90 or newer, <code>make</code>, <code>curl</code>, and <code>unzip</code>. httpick goes to <code>~/.local/bin</code>, which must be on your <code>PATH</code>.</p>
+          <p>With <a href="https://brew.sh">Homebrew</a>, on macOS or Linux. You can also <a href="https://github.com/chriha/httpick#from-source">build it from source</a>.</p>
           <p>Variables, cookies, and everything else are in the <a href="https://github.com/chriha/httpick#readme">readme</a>.</p>
         </div>
-<pre tabindex="0" aria-label="Install and start">git clone https://github.com/chriha/httpick
-cd httpick
-make install
+<pre tabindex="0" aria-label="Install and start">brew install chriha/httpick/httpick
 
 cd ~/your/project
 httpick</pre>
