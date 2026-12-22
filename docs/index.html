@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>httpick: send .http files from your terminal</title>
+<meta name="description" content="A terminal interface for the .http files in your repository. Send requests, read the responses, and see what changed.">
+<meta name="theme-color" content="#b9a5f0">
+<meta property="og:title" content="httpick">
+<meta property="og:description" content="A terminal interface for the .http files in your repository.">
+<meta property="og:image" content="https://chriha.de/httpick/social.png">
+<meta property="og:url" content="https://chriha.de/httpick/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="preload" href="recursive.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face { font-family: Recursive; src: url(recursive.woff2) format("woff2"); font-weight: 300 1000; font-display: swap; }
+:root {
+  --lilac: #b9a5f0; --violet: #6a4fc4; --ink: #1b1e28; --paper: #fbfbfe; --mist: #eceaf8; --quiet: #565d76;
+  --gutter: clamp(1.25rem, 5vw, 4rem);
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--paper); color: var(--ink); overflow-x: clip;
+  font: 400 1.125rem/1.6 Recursive, system-ui, sans-serif; font-variation-settings: "MONO" 0, "CASL" 0;
+  -webkit-font-smoothing: antialiased;
+}
+.wrap { max-width: 78rem; margin-inline: auto; padding-inline: var(--gutter); }
+a { color: inherit; text-decoration-thickness: 1px; text-underline-offset: .22em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid var(--violet); outline-offset: 3px; border-radius: 3px; }
+h1, h2 { margin: 0; font-weight: 850; font-variation-settings: "MONO" 0, "CASL" 1; text-wrap: balance; }
+h1 { font-size: clamp(2.75rem, 8.2vw, 7rem); line-height: .98; letter-spacing: -.045em; }
+h2 { font-size: clamp(1.9rem, 3.6vw, 3rem); line-height: 1.08; letter-spacing: -.03em; }
+p { margin: 1.1rem 0 0; max-width: 34rem; text-wrap: pretty; }
+code, pre, kbd { font-family: Recursive, ui-monospace, monospace; font-variation-settings: "MONO" 1, "CASL" 0; }
+code { font-size: .94em; }
+kbd {
+  display: inline-block; min-width: 1.75em; padding: 0 .4em; border-radius: 5px; background: var(--mist);
+  font-size: .92em; font-weight: 600; line-height: 1.6; text-align: center;
+}
+pre {
+  margin: 0; padding: 1.5rem 1.6rem; overflow-x: auto; border-radius: 10px;
+  background: var(--ink); color: #d9deeb; font-size: .97rem; line-height: 1.7; tab-size: 2;
+}
+/* The colors of src/theme.rs */
+pre b { color: #b9a5f0; font-weight: 700; } pre i { color: #8791ad; font-style: normal; }
+.get { color: #7ab8f5; } .post { color: #8fd694; } .var { color: #e8b86b; } .stop { color: #f08a7e; }
+
+header { background: var(--lilac); }
+.bar { display: flex; align-items: center; justify-content: space-between; padding-block: 1.4rem; }
+.bar a { display: inline-flex; align-items: center; gap: .6rem; min-height: 2.75rem; font-weight: 600; }
+.bar .brand { font-size: 1.4rem; font-weight: 800; font-variation-settings: "CASL" 1; letter-spacing: -.02em; text-decoration: none; }
+.brand svg { width: 2rem; height: 2rem; }
+.intro { padding-block: clamp(2.5rem, 6vw, 5rem) clamp(2.5rem, 5vw, 4rem); }
+.below { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 27rem); gap: 2rem 4rem; align-items: end; margin-top: 2rem; }
+.below p { margin: 0; font-size: 1.3rem; line-height: 1.5; }
+.install { position: relative; }
+.install button {
+  position: absolute; bottom: .7rem; right: .7rem; min-height: 2.5rem; padding: 0 .9rem; border: 0; border-radius: 6px;
+  background: var(--lilac); color: var(--ink); font: inherit; font-size: .95rem; font-weight: 650; cursor: pointer;
+}
+.install button:hover { background: #d0c2f7; }
+.install button:focus-visible { outline-color: #fff; }
+
+/* The first screenshot lies on a plectrum and hangs over the edge of the lilac field */
+.stage { position: relative; background: linear-gradient(var(--lilac) 78%, var(--paper) 0); }
+.stage .wrap { position: relative; }
+.stage .pick {
+  position: absolute; z-index: 0; right: -9rem; top: -7%; height: 112%; aspect-ratio: 1; fill: var(--violet);
+  animation: strum .8s cubic-bezier(.2, .9, .25, 1.15) backwards;
+}
+@keyframes strum { from { transform: translateX(-7rem) rotate(-16deg); } }
+.shot { position: relative; display: block; width: 100%; height: auto; border-radius: 16px; box-shadow: 0 1.5rem 3.5rem -1rem #1b1e2880; }
+.dialog { display: block; width: 100%; height: auto; margin-top: 1rem; border-radius: 10px; }
+
+section { padding-top: clamp(5rem, 11vw, 9rem); }
+.pair { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 2rem clamp(2rem, 6vw, 5rem); align-items: center; }
+.pair.flip { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
+.pair.flip > :first-child { order: 2; }
+.head { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1rem clamp(2rem, 6vw, 5rem); margin-bottom: 3rem; }
+.head p:first-child { margin-top: .3rem; }
+
+dl { columns: 2; column-gap: clamp(2rem, 6vw, 5rem); margin: 2.5rem 0 0; }
+dl div { display: grid; grid-template-columns: 6rem 1fr; align-items: baseline; padding: .55rem 0; break-inside: avoid; }
+dd { margin: 0; }
+
+.end { margin-top: clamp(5rem, 11vw, 9rem); padding-block: clamp(4rem, 8vw, 7rem) 2.5rem; background: var(--violet); color: #fff; }
+.end :focus-visible { outline-color: #fff; }
+.end footer { display: flex; flex-wrap: wrap; gap: .5rem 2rem; margin-top: clamp(4rem, 8vw, 6rem); font-size: 1rem; }
+.end footer span { margin-right: auto; }
+
+@media (max-width: 54rem) {
+  .below, .pair, .pair.flip, .head { grid-template-columns: minmax(0, 1fr); }
+  .pair.flip > :first-child { order: 0; }
+  .head { margin-bottom: 2rem; }
+  dl { columns: 1; }
+  pre { padding: 1.2rem; font-size: .875rem; }
+}
+/* Only the response: the whole window would be too small to read */
+@media (max-width: 40rem) {
+  .shot { aspect-ratio: 1.088; object-fit: cover; object-position: 100% 0; }
+  .stage .pick { right: -6rem; }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .stage .pick { animation: none; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <a class="brand" href="./">
+      <svg viewBox="0 0 64 64" aria-hidden="true"><path fill="#1b1e28" d="M9 15C10 7 16 3.500 23 5C40 9 55 19 59.500 28Q61.500 32 59.500 36C55 45 40 55 23 59C16 60.500 10 57 9 49C7 37 7 27 9 15Z"/><path stroke="#b9a5f0" stroke-width="6" stroke-linecap="round" d="M16 43L28 21M29 43L41 21"/></svg>
+      httpick
+    </a>
+    <a href="https://github.com/chriha/httpick">GitHub</a>
+  </div>
+  <div class="wrap intro">
+    <h1>Pick a request.<br>Press enter.</h1>
+    <div class="below">
+      <p>httpick is a terminal interface for the <code>.http</code> files in your repository. It lists every request it finds, sends them, and reloads when a file changes.</p>
+      <div class="install">
+        <pre id="commands">git clone https://github.com/chriha/httpick
+cd httpick
+make install</pre>
+        <button type="button" hidden>Copy</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div class="stage">
+    <div class="wrap">
+      <svg class="pick" viewBox="0 0 64 64" aria-hidden="true"><path d="M9 15C10 7 16 3.500 23 5C40 9 55 19 59.500 28Q61.500 32 59.500 36C55 45 40 55 23 59C16 60.500 10 57 9 49C7 37 7 27 9 15Z"/></svg>
+      <img class="shot" src="screenshot.png" width="2240" height="1346" alt="httpick with a list of requests on the left and a JSON response on the right">
+    </div>
+  </div>
+
+  <section class="wrap pair">
+    <div>
+      <h2>Your requests stay in plain files</h2>
+      <p>They live next to your code, in the format that JetBrains IDEs and VS Code extensions use, and go through review like everything else.</p>
+      <p>Requests can use each other’s responses. If <code>login</code> has not been sent yet, httpick asks, then sends it first.</p>
+      <p>Paste a <code>curl</code> command from your browser to add it as a request.</p>
+    </div>
+<div>
+<pre tabindex="0" aria-label="Example of a .http file"><b>### login</b>
+<span class="post">POST</span> <span class="var">{{domain}}</span>/login
+
+<b>### My bookings</b>
+<span class="get">GET</span> <span class="var">{{domain}}</span>/bookings
+Authorization: Bearer <span class="var">{{login.response.body.$.token}}</span></pre>
+      <img class="dialog" src="login-first.png" width="1672" height="497" loading="lazy" alt="httpick asks: This request needs the response to login. Send that first?">
+    </div>
+  </section>
+
+  <section class="wrap">
+    <div class="head">
+      <h2>See what changed since the last response</h2>
+      <div>
+        <p>Send a request twice and press <kbd>d</kbd> to compare. <kbd>&lt;</kbd> and <kbd>&gt;</kbd> go through the last 10 responses.</p>
+        <p>Press <kbd>a</kbd>, and httpick sends the request again whenever you save a change to it.</p>
+      </div>
+    </div>
+    <img class="shot" src="changes.png" width="2240" height="1346" loading="lazy" alt="Two responses compared: removed lines are red, added lines are green">
+  </section>
+
+  <section class="wrap pair flip">
+    <div>
+      <h2>Production asks first</h2>
+      <p>One file holds the values for all environments, and <kbd>E</kbd> switches between them. With <code>confirm: true</code>, httpick asks before it sends anything that could change data.</p>
+      <p><code>httpick init</code> creates the file and has Git ignore it. Values from JetBrains environment files are taken over.</p>
+    </div>
+<pre tabindex="0" aria-label="Example of httpick.env.yaml"><i># httpick.env.yaml</i>
+<b>local:</b>
+  domain: http://localhost:8000
+
+<b>production:</b>
+  confirm: <span class="stop">true</span>
+  domain: https://api.example.com</pre>
+  </section>
+
+  <section class="wrap pair">
+    <div>
+      <h2>The same requests in scripts</h2>
+      <p><code>httpick run</code> prints the body of the response, and fails if the status is 400 or higher.</p>
+    </div>
+<pre tabindex="0" aria-label="Example of httpick run">httpick run api/huts.http \
+  --name "Show hut" --env local | jq .beds.free
+<i>9</i></pre>
+  </section>
+
+  <section class="wrap">
+    <h2>A few keys to start with</h2>
+    <p>In the response, the cursor moves as in Vim. <kbd>?</kbd> shows all keys.</p>
+    <dl>
+      <div><dt><kbd>enter</kbd></dt><dd>Send the request</dd></div>
+      <div><dt><kbd>/</kbd></dt><dd>Filter the list, or search the text</dd></div>
+      <div><dt><kbd>s</kbd></dt><dd>Set the variables of this request</dd></div>
+      <div><dt><kbd>E</kbd></dt><dd>Switch environment</dd></div>
+      <div><dt><kbd>i</kbd></dt><dd>Edit the request in your editor</dd></div>
+      <div><dt><kbd>|</kbd></dt><dd>Run the response through a command, such as <code>jq .items</code></dd></div>
+      <div><dt><kbd>o</kbd></dt><dd>Open the response in your editor</dd></div>
+      <div><dt><kbd>c</kbd></dt><dd>Copy as cURL</dd></div>
+    </dl>
+  </section>
+
+  <div class="end">
+    <div class="wrap">
+      <div class="pair">
+        <div>
+          <h2>Install it, then open your repository</h2>
+          <p>You need macOS or Linux with Rust 1.90 or newer, <code>make</code>, <code>curl</code>, and <code>unzip</code>. httpick goes to <code>~/.local/bin</code>, which must be on your <code>PATH</code>.</p>
+          <p>Variables, cookies, and everything else are in the <a href="https://github.com/chriha/httpick#readme">readme</a>.</p>
+        </div>
+<pre tabindex="0" aria-label="Install and start">git clone https://github.com/chriha/httpick
+cd httpick
+make install
+
+cd ~/your/project
+httpick</pre>
+      </div>
+      <footer>
+        <span>Open source under the <a href="https://github.com/chriha/httpick/blob/main/LICENSE">MIT license</a></span>
+        <a href="https://github.com/chriha/httpick/releases">Releases</a>
+        <a href="https://github.com/chriha/httpick/issues">Report a problem</a>
+      </footer>
+    </div>
+  </div>
+</main>
+<script>
+const button = document.querySelector("button");
+if (navigator.clipboard) {
+  button.hidden = false;
+  button.onclick = async () => {
+    await navigator.clipboard.writeText(document.getElementById("commands").textContent);
+    button.textContent = "Copied";
+    setTimeout(() => button.textContent = "Copy", 1500);
+  };
+}
+</script>
+</body>
+</html>
