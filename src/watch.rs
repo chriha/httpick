@@ -35,11 +35,6 @@ pub enum Progress {
     Environments { folder: String },
 }
 
-/// The repository around `folder`, or `folder` itself outside of one.
-pub fn repository(folder: &Path) -> PathBuf {
-    folder.ancestors().find(|path| path.join(".git").exists()).unwrap_or(folder).to_path_buf()
-}
-
 pub fn relative(root: &Path, path: &Path) -> String {
     path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned()
 }

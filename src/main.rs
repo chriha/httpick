@@ -18,7 +18,7 @@ const HELP: &str = "\
 Browse, send, and edit the requests in a project's .http files.
 
 Usage:
-  httpick [folder]        Open the requests in a folder, or in the current repository
+  httpick [folder]        Open the requests in a folder, or in the current one
   httpick init [folder]   Create httpick.env.yaml and its example, and have Git ignore the former.
                           Takes over existing http-client.env.json files.
   httpick run <file>      Send one request from a file and print the body of the response. Fails if the status is
@@ -67,7 +67,7 @@ fn start() -> Result<bool, String> {
         arguments.remove(0);
     }
     let root = match &arguments[..] {
-        [] => watch::repository(&std::env::current_dir().map_err(|error| error.to_string())?),
+        [] => std::env::current_dir().map_err(|error| error.to_string())?,
         [folder] => PathBuf::from(folder).canonicalize().map_err(|error| format!("{folder}: {error}"))?,
         _ => return Err("expected one folder. Try httpick --help".into()),
     };

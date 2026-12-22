@@ -67,7 +67,7 @@ pub fn run(options: Options, out: &mut dyn Write) -> Result<bool, String> {
     if !path.is_file() {
         return Err(format!("{} is not a file", options.file));
     }
-    let root = root(&path);
+    let root = root(&std::env::current_dir().map_err(|error| error.to_string())?, &path);
     let store = Store::open(&root)?;
     run_in(root, &path, store, options, out)
 }
@@ -100,14 +100,10 @@ fn run_in(root: PathBuf, path: &Path, mut store: Store, options: Options, out: &
     Ok(response.status < 400)
 }
 
-/// The nearest folder with an environment file, but not beyond the repository if there is one. Without such a file,
-/// the repository or the file's own folder.
-fn root(file: &Path) -> PathBuf {
-    let folder = file.parent().unwrap_or(Path::new("/"));
-    let repository = watch::repository(folder);
-    let bounded = repository.join(".git").exists();
-    let mut inside = folder.ancestors().take_while(|folder| !bounded || folder.starts_with(&repository));
-    inside.find(|folder| folder.join(FILE).exists()).unwrap_or(&repository).to_path_buf()
+/// The folder httpick was started in, or the file's own folder if it is somewhere else. Never one further up: that
+/// could be a home folder with a `.git`, and all of it would be searched.
+fn root(current: &Path, file: &Path) -> PathBuf {
+    if file.starts_with(current) { current } else { file.parent().unwrap_or(current) }.to_path_buf()
 }
 
 fn choose(requests: &[Request], file: &str, name: Option<&str>) -> Result<usize, String> {
@@ -209,6 +205,14 @@ mod tests {
     }
 
     #[test]
+    fn never_looks_further_up() {
+        let root = |current: &str, file: &str| root(Path::new(current), Path::new(file));
+        assert_eq!(root("/home/project", "/home/project/api/a.http"), Path::new("/home/project"));
+        assert_eq!(root("/home/project/api", "/home/project/api/a.http"), Path::new("/home/project/api"));
+        assert_eq!(root("/home/project", "/home/other/api/a.http"), Path::new("/home/other/api"));
+    }
+
+    #[test]
     fn sends_what_is_needed() {
         let host = send::tests::echo_server();
         let folder = std::env::temp_dir().join(format!("httpick-run-{}", std::process::id()));
@@ -229,7 +233,7 @@ mod tests {
             let arguments: Vec<String> = format!("x {arguments}").split_whitespace().map(str::to_owned).collect();
             let store = Store::open_in(folder.join("state")).unwrap();
             let mut out = Vec::new();
-            let result = run_in(root(&path), &path, store, Options::parse(&arguments)?, &mut out);
+            let result = run_in(folder.clone(), &path, store, Options::parse(&arguments)?, &mut out);
             result.map(|fine| (fine, String::from_utf8(out).unwrap()))
         };
         let (fine, body) = run("--name show").unwrap();

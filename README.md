@@ -23,7 +23,7 @@ The first run downloads the native part of [OpenTUI](https://github.com/anomalyc
 ## Use
 
 ```sh
-httpick              # the repository you are in
+httpick              # the folder you are in
 httpick path/to/api  # only this folder
 httpick init         # set up an environment file
 httpick run api/users.http --name login --env stage   # send one request and print the response
@@ -96,7 +96,7 @@ environment, httpick asks before it sends it.
 
 ### httpick.env.yaml
 
-One file at the root of the project holds all environments:
+One file in the folder where you start httpick holds all environments. httpick never looks in the folders above it:
 
 ```yaml
 shared:                # for every environment
