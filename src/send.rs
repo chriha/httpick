@@ -558,6 +558,22 @@ pub fn pretty(json: &str) -> String {
     text
 }
 
+/// What changed from one text to another, as `diff -U` shows it without the file names. Empty if nothing did.
+pub fn diff(before: &str, after: &str) -> Result<String, String> {
+    let failed = |error: std::io::Error| format!("Could not run diff: {error}");
+    let folder = Folder::new().map_err(failed)?;
+    for (name, text) in [("before", before), ("after", after)] {
+        // With a line break at the end, diff does not go on about a missing one.
+        fs::write(folder.0.join(name), format!("{text}\n")).map_err(failed)?;
+    }
+    let output =
+        Command::new("diff").args(["-U", "3", "before", "after"]).current_dir(&folder.0).output().map_err(failed)?;
+    if output.status.code().is_none_or(|code| code > 1) {
+        return Err(format!("diff failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).lines().skip(2).collect::<Vec<_>>().join("\n"))
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -728,6 +744,12 @@ pub mod tests {
         );
         let uuid = dynamic("$uuid").unwrap();
         assert!(uuid.len() == 36 && &uuid[14..15] == "4" && uuid != dynamic("$uuid").unwrap(), "{uuid}");
+    }
+
+    #[test]
+    fn compares() {
+        assert_eq!(diff("a\nb\nc", "a\nB\nc").unwrap(), "@@ -1,3 +1,3 @@\n a\n-b\n+B\n c");
+        assert_eq!(diff("a", "a").unwrap(), "");
     }
 
     #[test]

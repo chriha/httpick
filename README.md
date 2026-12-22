@@ -40,12 +40,16 @@ Press `?` for all keys. The important ones:
 | `E` | Switch environment |
 | `i` | Edit the request in `$VISUAL` or `$EDITOR`, or else Vim, at the cursor |
 | `tab`, `1` to `4` | Body, Headers, Request, Timing |
+| `<`, `>` | Go through the last 10 responses of the request |
+| `d` | Show what changed since the response before |
 | `c` | Copy as cURL |
 | `/` | Filter the list, or search the text |
 | `esc` | Cancel, clear, or go back to the list |
 
 The response and the request have a cursor that moves as in Vim: `h j k l w b e 0 $ g G`. Select with `v` or `V` and
 copy with `y`. `Y` copies everything.
+
+Responses are only kept in memory, and gone when you quit.
 
 ## Variables
 

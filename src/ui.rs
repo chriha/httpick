@@ -22,6 +22,8 @@ const SIDEBAR_WIDTH: u32 = 44;
 /// Below this many columns only one pane shows at a time.
 const NARROW: u16 = 90;
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Responses kept for each request. Only in memory: they can hold secrets.
+const KEPT: usize = 10;
 /// Request bodies past this size show without syntax colors.
 const HIGHLIGHT_BYTES: usize = 50_000;
 
@@ -32,6 +34,8 @@ const KEYS: &[(&str, &str)] = &[
     ("i", "Edit in Vim, at the cursor"),
     ("tab", "Next view, 1 to 4 pick one"),
     ("esc", "Cancel, clear, or go back to the requests"),
+    ("< >", "Older or newer response"),
+    ("d", "Compare the response with the one before it"),
     ("c", "Copy the request as cURL"),
     ("z", "Hide or show the requests"),
     ("q", "Quit"),
@@ -74,6 +78,7 @@ struct Answer {
     text: Option<String>,
     /// Where it came from. Its values are of no use anywhere else.
     environment: String,
+    at: Instant,
 }
 
 #[derive(Clone, Default)]
@@ -101,6 +106,14 @@ struct Entry {
     id: u64,
     request: Request,
     run: RefCell<Run>,
+    /// The last responses, the newest at the end.
+    answers: RefCell<Vec<Shown>>,
+}
+
+impl Entry {
+    fn is_answered(&self) -> bool {
+        matches!(*self.run.borrow(), Run::Done(_))
+    }
 }
 
 struct Row {
@@ -197,6 +210,10 @@ pub struct Ui {
     /// The request as the Request tab shows it, line by line, to find the cursor's place in the file.
     filled: RefCell<Vec<Filled>>,
     tab: Cell<Tab>,
+    /// How far the shown response is from the latest state of the request.
+    back: Cell<usize>,
+    /// Body shows what changed since the response before.
+    comparing: Cell<bool>,
     pane: Cell<Pane>,
     zoomed: Cell<bool>,
     editing: Cell<bool>,
@@ -263,6 +280,8 @@ impl Ui {
             selected: Cell::new(None),
             filled: RefCell::default(),
             tab: Cell::new(Tab::Body),
+            back: Cell::new(0),
+            comparing: Cell::new(false),
             pane: Cell::new(Pane::List),
             zoomed: Cell::new(false),
             editing: Cell::new(false),
@@ -448,14 +467,14 @@ impl Ui {
         let old = self.entries.take();
         let known: Vec<&Request> = old.iter().map(|entry| &entry.request).collect();
         let entries = carry_over(&known, &requests).into_iter().zip(&requests).map(|(from, request)| {
-            let (id, run) = from.map_or_else(
+            let (id, run, answers) = from.map_or_else(
                 || {
                     self.next_id.set(self.next_id.get() + 1);
-                    (self.next_id.get(), Run::Unsent)
+                    (self.next_id.get(), Run::Unsent, Vec::new())
                 },
-                |index| (old[index].id, old[index].run.take()),
+                |index| (old[index].id, old[index].run.take(), old[index].answers.take()),
             );
-            Rc::new(Entry { id, request: request.clone(), run: RefCell::new(run) })
+            Rc::new(Entry { id, request: request.clone(), run: RefCell::new(run), answers: RefCell::new(answers) })
         });
         *self.entries.borrow_mut() = entries.collect();
         project.requests = requests;
@@ -483,15 +502,58 @@ impl Ui {
         self.entries.borrow().iter().find(|entry| entry.id == id).cloned()
     }
 
+    /// What the right side shows: the latest state of the request, or an older response.
     fn run(&self) -> Run {
-        self.entry().map_or(Run::Unsent, |entry| entry.run.borrow().clone())
+        let Some(entry) = self.entry() else { return Run::Unsent };
+        if self.back.get() == 0 {
+            return entry.run.borrow().clone();
+        }
+        let answers = entry.answers.borrow();
+        self.answer_position().map_or(Run::Unsent, |(at, _)| Run::Done(answers[at].clone()))
+    }
+
+    /// The position of the shown response among those of its request, and how many there are.
+    fn answer_position(&self) -> Option<(usize, usize)> {
+        let entry = self.entry()?;
+        let count = entry.answers.borrow().len();
+        // Unless the request failed since, its newest response is what it shows without going back.
+        let at = count.checked_sub(usize::from(entry.is_answered()) + self.back.get())?;
+        (at < count).then_some((at, count))
+    }
+
+    fn step_answer(self: &Rc<Self>, older: bool) {
+        let Some(entry) = self.entry() else { return };
+        let oldest = entry.answers.borrow().len().saturating_sub(usize::from(entry.is_answered()));
+        let back = self.back.get();
+        let to = if older { (back + 1).min(oldest) } else { back.saturating_sub(1) };
+        if to == back {
+            return self.toast(if older { "There is no older response" } else { "This is the latest" });
+        }
+        self.back.set(to);
+        self.show_status();
+        self.show_content();
+    }
+
+    fn compare(&self) {
+        self.comparing.set(!self.comparing.get());
+        self.tab.set(Tab::Body);
+        self.show_status();
+        self.show_content();
+    }
+
+    /// The latest response to a request in this environment.
+    fn latest(&self, entry: &Entry) -> Option<Shown> {
+        let environment = &self.store.borrow().environment;
+        entry.answers.borrow().iter().rev().find(|answer| answer.environment == *environment).cloned()
     }
 
     fn find(&self, request: &Request, name: &str) -> Option<Found> {
         if let Some((from, what)) = http::reference(name) {
             let from = self.named(request, from)?;
-            let Run::Done(answer) = &*from.run.borrow() else { return None };
-            let value = answer.response.pick(what).filter(|_| answer.environment == self.store.borrow().environment)?;
+            if matches!(*from.run.borrow(), Run::Sending { .. }) {
+                return None;
+            }
+            let value = self.latest(&from)?.response.pick(what)?;
             return Some(Found { value, scope: String::new(), source: Source::Response });
         }
         let project = self.project.borrow();
@@ -587,6 +649,9 @@ impl Ui {
             KeyCode::Char('s') => self.set_variables(None, AfterSaving::Stay),
             KeyCode::Char('E') => self.pick_environment(),
             KeyCode::Char('c') => self.copy_curl(),
+            KeyCode::Char('<') => self.step_answer(true),
+            KeyCode::Char('>') => self.step_answer(false),
+            KeyCode::Char('d') => self.compare(),
             KeyCode::Char('?') => self.show_keys(),
             KeyCode::Char('q') => self.app.quit(),
             KeyCode::PageDown | KeyCode::PageUp => self.viewer.page(key.code == KeyCode::PageDown),
@@ -721,6 +786,7 @@ impl Ui {
 
     fn select(&self, id: Option<u64>) {
         self.selected.set(id);
+        self.back.set(0);
         self.show_rows();
         self.show_request();
         self.scroll_to_selected();
@@ -831,10 +897,19 @@ impl Ui {
                 let response = &shown.response;
                 phases = Some(response.phases);
                 let skipped = self.entry().is_some_and(|entry| entry.request.has_script);
+                let which = match self.answer_position() {
+                    Some((at, count)) if self.back.get() > 0 => {
+                        format!("   {} of {count}, {} in {}", at + 1, ago(shown.at.elapsed()), shown.environment)
+                    }
+                    _ => String::new(),
+                };
+                let comparing = if self.comparing.get() { "   changes" } else { "" };
                 self.status.set_text([
                     format!("{} {}", response.status, response.reason).fg(status_color(&theme, response.status)).bold(),
                     format!("   {}", milliseconds(response.total())).into(),
                     format!("   {}", size(response.body.len() as u64)).into(),
+                    which.fg(theme.accent),
+                    comparing.fg(theme.accent),
                     format!("   {}", response.header("content-type").unwrap_or_default()).fg(theme.muted),
                     if skipped { "   script not run" } else { "" }.fg(theme.warning),
                 ])
@@ -894,6 +969,21 @@ impl Ui {
             (_, Run::Unsent) => note("Nothing yet. Press enter to send the request.".into()),
             (_, Run::Sending { .. }) => note("Waiting for the response.".into()),
             (_, Run::Failed(message)) => self.viewer.show(message, None, Vec::new(), None),
+            (Tab::Body, Run::Done(shown)) if self.comparing.get() => {
+                let before = self.entry().and_then(|entry| {
+                    let (at, _) = self.answer_position()?;
+                    entry.answers.borrow().get(at.checked_sub(1)?).cloned()
+                });
+                match before.as_ref().map(|before| (&before.text, &shown.text)) {
+                    None => note("There is no older response to compare with.".into()),
+                    Some((Some(before), Some(after))) => match send::diff(before, after) {
+                        Ok(changes) if changes.is_empty() => note("The body is the same as before.".into()),
+                        Ok(changes) => self.show_changes(&changes),
+                        Err(message) => note(message),
+                    },
+                    Some(_) => note("Only text can be compared.".into()),
+                }
+            }
             (Tab::Body, Run::Done(shown)) => match &shown.text {
                 _ if shown.response.body.is_empty() => note("The response has no body.".into()),
                 None => note(format!(
@@ -967,6 +1057,20 @@ impl Ui {
         content.marks.extend(variables);
         *self.filled.borrow_mut() = filled;
         self.viewer.show(content.text, None, content.marks, Some(request.first_line));
+    }
+
+    fn show_changes(&self, changes: &str) {
+        let mut content = Marked::default();
+        for line in changes.split_inclusive('\n') {
+            let color = match line.as_bytes()[0] {
+                b'+' => Some(self.theme.success),
+                b'-' => Some(self.theme.error),
+                b'@' => Some(self.theme.muted),
+                _ => None,
+            };
+            content.push(line, color.map(|color| Style::new().fg(color)));
+        }
+        self.viewer.show(content.text, None, content.marks, None);
     }
 
     fn show_timing(&self, response: &Response) {
@@ -1129,7 +1233,7 @@ impl Ui {
         std::thread::spawn(move || {
             let result = send::send(&prepared, &cancel).map(|response| {
                 let text = response.text();
-                Arc::new(Answer { response, text, environment })
+                Arc::new(Answer { response, text, environment, at: Instant::now() })
             });
             // The app may be gone by now, and nobody waits for the answer then.
             let _ = proxy.send(Finished { id, cancel, result });
@@ -1161,14 +1265,14 @@ impl Ui {
                 "“{from}” needs the response to this request, and the other way round."
             )));
         }
-        let why = match &*first.run.borrow() {
-            Run::Done(answer) if answer.environment == self.store.borrow().environment => {
+        if matches!(*first.run.borrow(), Run::Sending { .. }) {
+            return Some(Obstacle::Other(format!("Still waiting for the response to “{from}”.")));
+        }
+        let why = match self.latest(&first) {
+            Some(answer) => {
                 format!("“{from}” answered {}, but its response has no {what}. Send it again?", answer.response.status)
             }
-            Run::Sending { .. } => {
-                return Some(Obstacle::Other(format!("Still waiting for the response to “{from}”.")));
-            }
-            _ => format!("This request needs the response to “{from}”. Send that first?"),
+            None => format!("This request needs the response to “{from}”. Send that first?"),
         };
         Some(Obstacle::Response(first.id, why))
     }
@@ -1220,6 +1324,13 @@ impl Ui {
 
     fn set_run(self: &Rc<Self>, entry: &Rc<Entry>, run: Run) {
         let answered = matches!(run, Run::Done(_) | Run::Failed(_));
+        if let Run::Done(answer) = &run {
+            let mut answers = entry.answers.borrow_mut();
+            if answers.len() == KEPT {
+                answers.remove(0);
+            }
+            answers.push(answer.clone());
+        }
         *entry.run.borrow_mut() = run;
         let sending = self.entries.borrow().iter().any(|entry| matches!(*entry.run.borrow(), Run::Sending { .. }));
         if !sending {
@@ -1237,6 +1348,7 @@ impl Ui {
         }
         self.show_rows();
         if self.selected.get() == Some(entry.id) {
+            self.back.set(0);
             // Whoever sends from the request wants to see the answer.
             if answered && self.tab.get() == Tab::Request {
                 self.tab.set(Tab::Body);
@@ -1680,6 +1792,14 @@ fn carry_over(old: &[&Request], new: &[Request]) -> Vec<Option<usize>> {
     from
 }
 
+fn ago(time: Duration) -> String {
+    match time.as_secs() {
+        seconds @ 0..60 => format!("{seconds} s ago"),
+        seconds @ 60..3600 => format!("{} min ago", seconds / 60),
+        seconds => format!("{} h ago", seconds / 3600),
+    }
+}
+
 fn milliseconds(ms: f64) -> String {
     if ms < 10.0 { format!("{ms:.1} ms") } else { format!("{ms:.0} ms") }
 }
@@ -1916,6 +2036,47 @@ mod tests {
         test.press("enter y");
         test.answered();
         test.expect("201 Made");
+    }
+
+    #[test]
+    fn keeps_and_compares_responses() {
+        let test = start("history", 130);
+        let entry = test.ui.entry().unwrap();
+        for body in ["one\nsame", "two\nsame"] {
+            let answer = Answer {
+                response: Response { status: 200, body: body.into(), ..Response::default() },
+                text: Some(body.into()),
+                environment: "local".into(),
+                at: Instant::now(),
+            };
+            test.ui.set_run(&entry, Run::Done(Arc::new(answer)));
+        }
+        test.expect("two");
+        test.press("<");
+        test.expect("1 of 2, 0 s ago in local");
+        test.expect("one");
+        test.press("<");
+        test.expect("There is no older response");
+        test.press("d");
+        test.expect("There is no older response to compare with.");
+        test.press(">");
+        test.expect("-one");
+        test.expect("+two");
+        test.press("d");
+        assert!(!test.screen().contains("+two"));
+
+        // A failure does not hide what came before it.
+        test.ui.set_run(&entry, Run::Failed("no luck".into()));
+        test.expect("no luck");
+        test.press("<");
+        test.expect("2 of 2");
+        test.press("<");
+        test.expect("1 of 2");
+        for _ in 0..KEPT + 3 {
+            let shown = test.ui.latest(&entry).unwrap();
+            test.ui.set_run(&entry, Run::Done(shown));
+        }
+        assert_eq!(entry.answers.borrow().len(), KEPT);
     }
 
     #[test]
