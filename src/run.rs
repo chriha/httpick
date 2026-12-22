@@ -15,6 +15,8 @@ pub struct Options {
     name: Option<String>,
     environment: Option<String>,
     variables: Vec<(String, String)>,
+    /// Send even where the environment has `confirm: true`.
+    yes: bool,
 }
 
 impl Options {
@@ -27,6 +29,7 @@ impl Options {
             match argument.as_str() {
                 "--name" => options.name = Some(value()?),
                 "--env" => options.environment = Some(value()?),
+                "--yes" => options.yes = true,
                 "--var" => {
                     let variable = value()?;
                     let (name, value) = variable.split_once('=').ok_or("--var needs name=value")?;
@@ -51,6 +54,7 @@ struct Runner {
     project: Project,
     store: Store,
     variables: Vec<(String, String)>,
+    yes: bool,
     /// By position in the project's requests.
     responses: HashMap<usize, Response>,
 }
@@ -70,6 +74,10 @@ pub fn run(options: Options, out: &mut dyn Write) -> Result<bool, String> {
 fn run_in(root: PathBuf, path: &Path, mut store: Store, options: Options, out: &mut dyn Write) -> Result<bool, String> {
     let project = watch::load(&root, path);
     if let Some(problem) = &project.problem {
+        if project.unreadable {
+            // It may hold a `confirm: true` that nobody would know about.
+            return Err(problem.clone());
+        }
         eprintln!("httpick: {problem}");
     }
     let names = &project.environments.names;
@@ -83,7 +91,8 @@ fn run_in(root: PathBuf, path: &Path, mut store: Store, options: Options, out: &
     }
     let file = watch::relative(&root, path);
     let index = choose(&project.requests, &file, options.name.as_deref())?;
-    let mut runner = Runner { root, project, store, variables: options.variables, responses: HashMap::new() };
+    let (variables, yes) = (options.variables, options.yes);
+    let mut runner = Runner { root, project, store, variables, yes, responses: HashMap::new() };
     runner.send(index, &mut Vec::new())?;
     let response = &runner.responses[&index];
     out.write_all(&response.body).and_then(|()| out.flush()).map_err(|error| error.to_string())?;
@@ -139,6 +148,10 @@ impl Runner {
     fn send(&mut self, index: usize, waiting: &mut Vec<usize>) -> Result<(), String> {
         let request = self.project.requests[index].clone();
         let title = request.title().to_owned();
+        let environment = &self.store.environment;
+        if !self.yes && !request.only_reads() && self.project.environments.asks_first(environment) {
+            return Err(format!("{title} is a {} and {environment} wants a confirmation. Add --yes", request.method));
+        }
         waiting.push(index);
         // Look again after each response: its values can bring in variables that were out of sight.
         loop {
@@ -200,11 +213,16 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("httpick-run-{}", std::process::id()));
         // A dot folder is skipped when looking for files, but not when it is asked for.
         fs::create_dir_all(folder.join(".api")).unwrap();
-        fs::write(folder.join(FILE), format!("local:\n  domain: {host}\nstage:\n")).unwrap();
+        fs::write(
+            folder.join(FILE),
+            format!("local:\n  domain: {host}\nstage:\nlive:\n  confirm: true\n  domain: {host}\n"),
+        )
+        .unwrap();
         let path = folder.join(".api/x.http");
         let text = "### login\nGET {{domain}}/json\n\n### show\nGET {{domain}}/me?{{login.response.body.$.name}}\n\n\
             ### gone\nGET {{domain}}/missing\n\n### a\nGET {{b.response.body}}\n\n### b\nGET {{a.response.body}}\n\n\
-            ### nope\nGET {{login.response.body.$.nope}}\n";
+            ### nope\nGET {{login.response.body.$.nope}}\n\n\
+            ### change\nPOST {{domain}}/new\n";
         fs::write(&path, text).unwrap();
         let run = |arguments: &str| {
             let arguments: Vec<String> = format!("x {arguments}").split_whitespace().map(str::to_owned).collect();
@@ -219,10 +237,13 @@ mod tests {
         let (_, body) = run(&format!("--name show --env stage --var domain={host}")).unwrap();
         assert!(body.starts_with("GET /me?Star "), "{body}");
 
+        assert!(run("--name change --env live --yes").unwrap().0 && run("--name login --env live").unwrap().0);
+
         for (arguments, message) in [
+            ("--name change --env live", "Add --yes"),
             ("", "Pick one with --name:\n  login\n  show"),
             ("--name other", "no request named other"),
-            ("--name show --env prod", "no environment prod, only local, stage"),
+            ("--name show --env prod", "no environment prod, only local, stage, live"),
             ("--name login --env stage", "login needs domain, which is not set in stage"),
             ("--name a", "the other way round"),
             ("--name nope", "login answered 200, but its response has no body.$.nope"),
@@ -230,6 +251,8 @@ mod tests {
             let error = run(arguments).unwrap_err();
             assert!(error.contains(message), "{error}");
         }
+        fs::write(folder.join(FILE), "live: [").unwrap();
+        assert!(run("--name change --env live").unwrap_err().starts_with(FILE));
         fs::remove_dir_all(folder).unwrap();
     }
 }

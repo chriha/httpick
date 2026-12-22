@@ -26,6 +26,7 @@ Options for run:
   --name <name>           Which request, if the file has several
   --env <environment>     Instead of the one chosen in the interface
   --var <name=value>      Set a variable. Can be used more than once.
+  --yes                   Send without asking, where the environment has confirm: true
 
 Options:
   -h, --help              Show this help

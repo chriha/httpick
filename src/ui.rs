@@ -121,10 +121,11 @@ enum Overlay {
 }
 
 /// What to do after a yes.
-#[derive(Clone)]
 enum Confirmed {
     /// Send the request `first`, then the one `then` that needs its response.
     SendFirst { first: u64, then: u64 },
+    /// Send exactly what was asked about, even if the file has changed since.
+    Send { id: u64, prepared: send::Prepared, environment: String },
 }
 
 /// What keeps a request from being sent.
@@ -1112,9 +1113,19 @@ impl Ui {
             Ok(prepared) => prepared,
             Err(message) => return self.fail(&entry, message),
         };
+        let environment = self.store.borrow().environment.clone();
+        if !request.only_reads() && self.project.borrow().environments.asks_first(&environment) {
+            let question = format!("{} {}", prepared.method, prepared.url);
+            let confirmed = Confirmed::Send { id: entry.id, prepared, environment: environment.clone() };
+            return self.confirm(&format!("Send this in {environment}?"), &question, confirmed);
+        }
+        self.deliver(&entry, prepared, environment);
+    }
+
+    fn deliver(self: &Rc<Self>, entry: &Rc<Entry>, prepared: send::Prepared, environment: String) {
         let cancel = Arc::new(AtomicBool::new(false));
-        self.set_run(&entry, Run::Sending { since: Instant::now(), cancel: cancel.clone() });
-        let (proxy, id, environment) = (self.app.proxy(), entry.id, self.store.borrow().environment.clone());
+        self.set_run(entry, Run::Sending { since: Instant::now(), cancel: cancel.clone() });
+        let (proxy, id) = (self.app.proxy(), entry.id);
         std::thread::spawn(move || {
             let result = send::send(&prepared, &cancel).map(|response| {
                 let text = response.text();
@@ -1424,15 +1435,15 @@ impl Ui {
             _ => 0,
         };
         let mut reset = None;
-        let confirmed = match &*self.overlay.borrow() {
-            Some(Overlay::Confirm(_, confirmed)) => Some(confirmed.clone()),
-            _ => None,
-        };
-        if let Some(confirmed) = confirmed {
+        if matches!(&*self.overlay.borrow(), Some(Overlay::Confirm(..))) {
             // Not enter: whoever presses it twice by accident must not agree to anything.
             if key.matches("y") {
-                self.close_overlay();
-                self.go_on(confirmed);
+                let overlay = self.overlay.take();
+                if let Some(Overlay::Confirm(view, confirmed)) = overlay {
+                    view.detach();
+                    self.set_pane(self.pane.get());
+                    self.go_on(confirmed);
+                }
             } else if ["escape", "n", "q"].iter().any(|name| key.matches(*name)) {
                 self.close_overlay();
                 self.waiting.borrow_mut().clear();
@@ -1517,6 +1528,12 @@ impl Ui {
                 self.select(Some(first));
                 self.send();
             }
+            Confirmed::Send { id, prepared, environment } => {
+                let entry = self.entries.borrow().iter().find(|entry| entry.id == id).cloned();
+                if let Some(entry) = entry {
+                    self.deliver(&entry, prepared, environment);
+                }
+            }
         }
     }
 
@@ -1567,7 +1584,10 @@ impl Ui {
     }
 
     fn show_environment(&self) {
-        self.environment_name.set_text(self.store.borrow().environment.clone().bold());
+        let environment = self.store.borrow().environment.clone();
+        let asks_first = self.project.borrow().environments.asks_first(&environment);
+        let color = if asks_first { self.theme.error } else { self.theme.foreground };
+        self.environment_name.set_text(environment.fg(color).bold());
     }
 
     fn show_notice(&self) {
@@ -1874,6 +1894,28 @@ mod tests {
         choose("second");
         test.press("enter");
         test.expect("needs the response to “first”");
+    }
+
+    #[test]
+    fn asks_before_changing_something() {
+        let test = start("confirm", 130);
+        let file = test.folder.join("project").join(crate::env::FILE);
+        let text = fs::read_to_string(&file).unwrap().replace("local:", "local:\n  confirm: true\n  name: Rex");
+        fs::write(file, text).unwrap();
+        let asks = || test.ui.project.borrow().environments.asks_first("local");
+        assert!(test.app.wait_until(Duration::from_secs(10), asks));
+        // Reading goes through.
+        test.press("enter");
+        test.answered();
+        test.expect("200 OK");
+        test.press("G enter enter");
+        test.expect("Send this in local?");
+        assert!(matches!(test.ui.run(), Run::Unsent));
+        test.press("escape");
+        assert!(matches!(test.ui.run(), Run::Unsent));
+        test.press("enter y");
+        test.answered();
+        test.expect("201 Made");
     }
 
     #[test]

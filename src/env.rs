@@ -17,6 +17,8 @@ pub const EXAMPLE: &str = "httpick.env.yaml.example";
 pub const JETBRAINS: [&str; 2] = ["http-client.env.json", "http-client.private.env.json"];
 /// Values under this name apply to every environment.
 const SHARED: &str = "shared";
+/// `confirm: true` in an environment has httpick ask before it sends anything that could change something there.
+const CONFIRM: &str = "confirm";
 
 /// Environment, then scope, then name. A scope is a folder or a file relative to the project, or `""` for all of it.
 type Values = BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>;
@@ -147,6 +149,10 @@ impl Environments {
         self.values.get(environment)?.get(scope)?.get(name)
     }
 
+    pub fn asks_first(&self, environment: &str) -> bool {
+        self.get(environment, "", CONFIRM).or_else(|| self.get(SHARED, "", CONFIRM)).is_some_and(|value| is_yes(value))
+    }
+
     fn write(&self, heading: &str, with_values: bool) -> String {
         let mut text = heading.to_owned();
         let shared = self.values.contains_key(SHARED).then_some(SHARED);
@@ -158,13 +164,23 @@ impl Environments {
                     text += &format!("  {}:\n", key(scope));
                 }
                 for (name, value) in variables {
-                    let value = if with_values { format!(" {}", quoted(value)) } else { String::new() };
+                    // Whoever copies the example must get the question too.
+                    let value = match name == CONFIRM && scope.is_empty() && is_yes(value) {
+                        true => " true".into(),
+                        false if with_values => format!(" {}", quoted(value)),
+                        false => String::new(),
+                    };
                     text += &format!("{indent}{}:{value}\n", key(name));
                 }
             }
         }
         text
     }
+}
+
+/// Everything that YAML versions take for true, so that a `Yes` does not quietly turn the question off.
+fn is_yes(value: &str) -> bool {
+    ["true", "yes", "on", "y", "1"].contains(&value.trim().to_lowercase().as_str())
 }
 
 fn key(name: &str) -> String {
@@ -318,6 +334,7 @@ const HEADING: &str = "\
 #
 #   shared:            values for every environment
 #   local:             an environment
+#     confirm: true    ask before sending anything but GET, HEAD, and OPTIONS
 #     domain: \"…\"      a variable, used as {{domain}}
 #     folder/name:     values for requests in one folder
 #       token: \"…\"
@@ -328,6 +345,7 @@ const EXAMPLE_HEADING: &str = "\
 #
 #   shared:            values for every environment
 #   local:             an environment
+#     confirm: true    ask before sending anything but GET, HEAD, and OPTIONS
 #     domain:          a variable, used as {{domain}}
 #     folder/name:     values for requests in one folder
 #       token:
@@ -457,6 +475,16 @@ stage:
         assert_eq!(get(&store, "providers/a/x.http", "user"), Some(("nested".into(), Environment)));
         store.environment = "stage".into();
         assert_eq!(get(&store, "providers/a/x.http", "user"), None);
+    }
+
+    #[test]
+    fn asks_first_where_told_to() {
+        let project =
+            Environments::parse("shared:\n  confirm: Yes\nlocal:\n  confirm: false\nprod:\n  a: 1\n").unwrap();
+        assert!(!project.asks_first("local") && project.asks_first("prod"));
+        assert!(!Environments::parse(TEXT).unwrap().asks_first("stage"));
+        let example = project.write("", false);
+        assert!(example.contains("shared:\n  confirm: true\n") && example.contains("a:\n"), "{example}");
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub struct Project {
     pub environments: Environments,
     /// Something the user should fix, such as a mistake in the environment file.
     pub problem: Option<String>,
+    /// The environment file has a mistake, so `environments` says nothing about it.
+    pub unreadable: bool,
 }
 
 /// What the first load is doing, for the startup screen. Paths are relative to the project.
@@ -95,9 +97,12 @@ fn read(root: &Path, files: &[PathBuf], report: &mut dyn FnMut(Progress)) -> Pro
     if let Ok(text) = fs::read_to_string(root.join(env::FILE)) {
         match Environments::parse(&text) {
             Ok(environments) => project.environments = environments,
-            Err(error) => project.problem = Some(format!("{}: {error}", env::FILE)),
+            Err(error) => {
+                project.problem = Some(format!("{}: {error}", env::FILE));
+                project.unreadable = true;
+            }
         }
-        if env::is_exposed(root) {
+        if !project.unreadable && env::is_exposed(root) {
             project.problem = Some(format!("Git does not ignore {}. Run: httpick init", env::FILE));
         }
     } else {

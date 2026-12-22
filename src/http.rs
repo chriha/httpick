@@ -35,6 +35,11 @@ impl Request {
         rest.find('/').map_or(rest, |slash| &rest[slash..])
     }
 
+    /// Whether the method promises to change nothing on the server.
+    pub fn only_reads(&self) -> bool {
+        matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS")
+    }
+
     pub fn body_lines(&self) -> &[String] {
         &self.lines[self.body.clone()]
     }

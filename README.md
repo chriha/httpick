@@ -91,9 +91,12 @@ local:
   providers/acme:      # only for requests in this folder
     token: other-secret
 
-stage:
-  domain: https://stage.example.com
+production:
+  confirm: true        # ask before sending anything but GET, HEAD, and OPTIONS
+  domain: https://example.com
 ```
+
+An environment with `confirm: true` shows in red.
 
 `httpick init` creates it, has Git ignore it, and writes an `httpick.env.yaml.example` with the names but no values.
 Commit the example. If the project has `http-client.env.json` files, as JetBrains IDEs use, their values are taken over.
@@ -112,7 +115,8 @@ It uses the same values and the same environment as the interface. `--env` picks
 values. Where there is no `httpick.env.yaml`, such as in CI, take secrets from the environment with `{{$env.TOKEN}}`:
 `--var` would show them in the process list.
 
-Nobody is there to ask, so requests whose responses are needed are sent first.
+Nobody is there to ask, so requests whose responses are needed are sent first. In an environment with `confirm: true`,
+anything but GET, HEAD, and OPTIONS needs `--yes`.
 
 ## What works in .http files
 
