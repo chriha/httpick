@@ -119,6 +119,20 @@ fn stamp(root: &Path, files: &[PathBuf]) -> Stamp {
     paths.map(|path| fs::metadata(path).ok().and_then(|data| Some((data.modified().ok()?, data.len())))).collect()
 }
 
+/// Reads the project after a change that led to the stamp `now`. Saving empties a file before it fills it, so this
+/// reads again until nothing changed meanwhile. Otherwise requests would seem to be gone, and lose their responses.
+fn read_settled(root: &Path, files: &[PathBuf], mut now: Stamp) -> (Project, Stamp) {
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let project = read(root, files, &mut |_| {});
+        let after = stamp(root, files);
+        if after == now {
+            return (project, now);
+        }
+        now = after;
+    }
+}
+
 /// Loads the project, telling the UI about its [`Progress`], then sends a new [`Project`] whenever a file changes, appears, or goes away.
 //
 // ponytail: polls. Checking known files costs next to nothing, and Linux would need a watch per folder otherwise.
@@ -159,8 +173,9 @@ pub fn start(root: PathBuf, proxy: AppProxy) {
                 }
             }
             if now != last {
-                last = now;
-                if proxy.send(read(&root, &files, &mut |_| {})).is_err() {
+                let project;
+                (project, last) = read_settled(&root, &files, now);
+                if proxy.send(project).is_err() {
                     return;
                 }
             }
@@ -192,5 +207,24 @@ mod tests {
         let environments = |folder: &str| Progress::Environments { folder: folder.into() };
         let reading = Progress::Reading { file: "api/a.http".into(), at: 1, files: 1 };
         assert_eq!(reports, [searching(""), searching("api"), reading, environments(""), environments("api")]);
+    }
+
+    #[test]
+    fn never_reads_a_half_written_file() {
+        let root = std::env::temp_dir().join(format!("httpick-settle-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let files = [root.join("a.http")];
+        // Saving empties a file before it fills it.
+        fs::write(&files[0], "").unwrap();
+        let now = stamp(&root, &files);
+        let project = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(10));
+                fs::write(&files[0], "GET http://x/\n").unwrap();
+            });
+            read_settled(&root, &files, now).0
+        });
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(project.requests.len(), 1);
     }
 }

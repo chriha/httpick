@@ -40,8 +40,11 @@ pub fn run(command: &str, folder: &Path, input: &[u8], cancel: &AtomicBool) -> R
         };
         // What it left in the background would keep the output open.
         let end = format!("kill -s KILL -- -{}", child.id());
-        let _ = Command::new("sh").args(["-c", &end]).stdin(Stdio::null()).stderr(Stdio::null()).status();
+        let kill = || Command::new("sh").args(["-c", &end]).stdin(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = kill();
         let _ = child.wait();
+        // Again, for what the shell was just starting: the first one can miss it.
+        let _ = kill();
         (status, output.join().unwrap_or_default(), error.join().unwrap_or_default())
     });
     let Some(status) = status.map_err(failed)? else { return Err("Canceled".into()) };
@@ -81,8 +84,11 @@ mod tests {
 
         let started = Instant::now();
         assert_eq!(run("sleep 30 & echo done", b""), Ok("done\n".into()));
-        let canceled = super::run("sleep 30 | cat", Path::new("/"), b"", &AtomicBool::new(true));
-        assert_eq!(canceled, Err("Canceled".into()));
-        assert!(started.elapsed() < Duration::from_secs(10));
+        // Often, as it matters what the shell is just starting.
+        for _ in 0..100 {
+            let canceled = super::run("sleep 30 | cat", Path::new("/"), b"", &AtomicBool::new(true));
+            assert_eq!(canceled, Err("Canceled".into()));
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
     }
 }
