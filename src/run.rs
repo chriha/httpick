@@ -2,7 +2,7 @@
 
 use crate::env::{FILE, Found, Source, Store};
 use crate::http::{self, Request};
-use crate::send::{self, Response};
+use crate::send::{self, Jar, Response};
 use crate::watch::{self, Project};
 use std::collections::HashMap;
 use std::io::Write;
@@ -57,6 +57,7 @@ struct Runner {
     yes: bool,
     /// By position in the project's requests.
     responses: HashMap<usize, Response>,
+    jar: Jar,
 }
 
 /// Sends the request, writes the body of the response to `out`, and says on standard error how it went. Returns
@@ -92,7 +93,7 @@ fn run_in(root: PathBuf, path: &Path, mut store: Store, options: Options, out: &
     let file = watch::relative(&root, path);
     let index = choose(&project.requests, &file, options.name.as_deref())?;
     let (variables, yes) = (options.variables, options.yes);
-    let mut runner = Runner { root, project, store, variables, yes, responses: HashMap::new() };
+    let mut runner = Runner { root, project, store, variables, yes, responses: HashMap::new(), jar: Jar::default() };
     runner.send(index, &mut Vec::new())?;
     let response = &runner.responses[&index];
     out.write_all(&response.body).and_then(|()| out.flush()).map_err(|error| error.to_string())?;
@@ -183,8 +184,8 @@ impl Runner {
         let path = self.root.join(&request.file);
         let find = |name: &str| self.find(&request, name).map(|found| found.value).or_else(|| send::dynamic(name));
         let prepared = send::prepare(&request, path.parent().unwrap_or(&self.root), &find)?;
-        let response =
-            send::send(&prepared, &AtomicBool::new(false)).map_err(|message| format!("{title}: {message}"))?;
+        let response = send::send(&prepared, &self.jar, &AtomicBool::new(false))
+            .map_err(|message| format!("{title}: {message}"))?;
         eprintln!("{title}: {} {}, {:.0} ms", response.status, response.reason, response.total());
         self.responses.insert(index, response);
         Ok(())

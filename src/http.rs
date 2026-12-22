@@ -21,6 +21,8 @@ pub struct Request {
     pub has_script: bool,
     pub follow_redirects: bool,
     pub insecure: bool,
+    /// Whether it takes part in keeping cookies.
+    pub cookies: bool,
     /// Seconds, from `# @timeout`.
     pub timeout: Option<u32>,
 }
@@ -93,6 +95,7 @@ fn parse_request(file: &str, name: &str, lines: &[&str], first_line: usize, resu
         has_script: false,
         follow_redirects: true,
         insecure: false,
+        cookies: true,
         timeout: None,
     };
     let mut at = 0;
@@ -163,6 +166,7 @@ fn setting(request: &mut Request, comment: &str) {
         "@name" => request.name = value.trim().into(),
         "@no-redirect" => request.follow_redirects = false,
         "@insecure" => request.insecure = true,
+        "@no-cookie-jar" => request.cookies = false,
         "@timeout" => request.timeout = value.trim().trim_end_matches('s').trim().parse().ok(),
         _ => {}
     }
@@ -228,6 +232,7 @@ X-Empty:
 
 ### Second one
 // @no-redirect
+# @no-cookie-jar
 # @timeout 5
 POST {{host}}/b HTTP/2
 Content-Type: application/json
@@ -261,7 +266,7 @@ https://example.com/no-method
 
         assert_eq!((second.name.as_str(), second.url.as_str()), ("Second one", "{{host}}/b"));
         assert_eq!(second.body_lines(), ["{", "    \"id\": {{{id}}}", "", "}"]);
-        assert!(second.has_script && !second.follow_redirects);
+        assert!(second.has_script && !second.follow_redirects && !second.cookies && first.cookies);
         assert_eq!(second.timeout, Some(5));
         // Lines match the file, so the editor opens in the right place.
         assert_eq!(SAMPLE.lines().nth(second.first_line - 1), Some(second.lines[0].as_str()));

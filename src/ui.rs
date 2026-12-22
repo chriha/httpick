@@ -4,7 +4,7 @@ use crate::curl;
 use crate::env::{Found, Source, Store};
 use crate::http::{self, Request};
 use crate::pipe;
-use crate::send::{self, Filled, PHASES, Response};
+use crate::send::{self, Filled, Jar, PHASES, Response};
 use crate::theme::{method_color, status_color};
 use crate::viewer::{Outcome, Viewer};
 use crate::watch::{Progress, Project};
@@ -12,6 +12,7 @@ use opentui::input::KeyEventKind;
 use opentui::prelude::*;
 use opentui::syntax::{SyntaxTheme, highlight};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -33,6 +34,7 @@ const HIGHLIGHT_BYTES: usize = 50_000;
 const KEYS: &[(&str, &str)] = &[
     ("enter", "Send the selected request"),
     ("s", "Set variables for this request"),
+    ("C", "Forget the cookies of this environment"),
     ("E", "Switch environment"),
     ("i", "Edit in Vim, at the cursor"),
     ("tab", "Next view, 1 to 4 pick one"),
@@ -262,6 +264,8 @@ pub struct Ui {
     overlay: RefCell<Option<Overlay>>,
     toast: Cell<Option<TimerId>>,
     resending: RefCell<Option<Resending>>,
+    /// By environment, so that a session never gets to the wrong place.
+    jars: RefCell<HashMap<String, Arc<Jar>>>,
     /// A file whose last request was just added, to select it once it is read.
     added: RefCell<Option<String>>,
     /// Requests sent for others: each id with the one that waits for its response.
@@ -341,6 +345,7 @@ impl Ui {
             overlay: RefCell::default(),
             toast: Cell::new(None),
             resending: RefCell::default(),
+            jars: RefCell::default(),
             added: RefCell::default(),
             waiting: RefCell::default(),
             spinner: RefCell::default(),
@@ -838,6 +843,7 @@ impl Ui {
             KeyCode::Char('s') => self.set_variables(None, AfterSaving::Stay),
             KeyCode::Char('E') => self.pick_environment(),
             KeyCode::Char('c') => self.copy_curl(),
+            KeyCode::Char('C') => self.forget_cookies(),
             KeyCode::Char('a') => self.toggle_resending(),
             KeyCode::Char('<') => self.step_answer(true),
             KeyCode::Char('>') => self.step_answer(false),
@@ -1449,8 +1455,9 @@ impl Ui {
         let cancel = Arc::new(AtomicBool::new(false));
         self.set_run(entry, Run::Sending { since: Instant::now(), cancel: cancel.clone() });
         let (proxy, id) = (self.app.proxy(), entry.id);
+        let jar = self.jars.borrow_mut().entry(environment.clone()).or_default().clone();
         std::thread::spawn(move || {
-            let result = send::send(&prepared, &cancel).map(|response| {
+            let result = send::send(&prepared, &jar, &cancel).map(|response| {
                 let text = response.text();
                 Arc::new(Answer { response, text, environment, at: Instant::now() })
             });
@@ -1461,6 +1468,18 @@ impl Ui {
         if self.app.size().0 < NARROW && !busy {
             self.set_pane(Pane::Content);
         }
+    }
+
+    fn forget_cookies(self: &Rc<Self>) {
+        // A request on its way keeps the old jar, and cannot bring anything back.
+        let environment = self.store.borrow().environment.clone();
+        let jar = self.jars.borrow_mut().remove(&environment);
+        // curl starts each line that holds a cookie with its host, and the heading with `# `.
+        let had = jar.is_some_and(|jar| {
+            jar.lock().is_ok_and(|text| text.lines().any(|line| !line.is_empty() && !line.starts_with("# ")))
+        });
+        let what = if had { "Forgot the cookies of" } else { "There are no cookies in" };
+        self.toast(&format!("{what} {environment}"));
     }
 
     fn toggle_resending(self: &Rc<Self>) {
@@ -1484,7 +1503,7 @@ impl Ui {
     fn resent(&self) -> Option<String> {
         let entry = self.resending_entry()?;
         let request = &entry.request;
-        let settings = (&request.method, request.follow_redirects, request.insecure, request.timeout);
+        let settings = (&request.method, request.follow_redirects, request.insecure, request.cookies, request.timeout);
         Some(format!("{settings:?} {}", self.fill(request, &request.sent_text()).text))
     }
 
@@ -2535,6 +2554,26 @@ mod tests {
         test.expect("no longer sends on its own");
         change(&text);
         assert_eq!(sent(), 1);
+    }
+
+    #[test]
+    fn keeps_cookies_until_told_to_forget() {
+        let test = start("cookies", 130);
+        let text = "### in\nGET {{domain}}/login\n\n### see\nGET {{domain}}/see\n";
+        fs::write(test.folder.join("project/z.http"), text).unwrap();
+        assert!(test.app.wait_until(Duration::from_secs(10), || test.ui.entries.borrow().len() == 5));
+        test.press("C");
+        test.expect("There are no cookies in local");
+        test.press("G k enter");
+        test.answered();
+        test.press("j enter");
+        test.answered();
+        test.expect("Cookie: session=abc");
+        test.press("C");
+        test.expect("Forgot the cookies of local");
+        test.press("enter");
+        test.answered();
+        assert!(!test.screen().contains("Cookie: session"));
     }
 
     #[test]

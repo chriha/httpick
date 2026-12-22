@@ -11,6 +11,7 @@ use std::ops::Range;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -91,8 +92,14 @@ pub struct Prepared {
     pub body: Vec<u8>,
     follow_redirects: bool,
     insecure: bool,
+    cookies: bool,
     timeout: Option<u32>,
 }
+
+/// The cookies of one environment, as curl writes them to a file. Only in memory: they are as good as passwords.
+//
+// ponytail: of requests sent at the same time, the last to finish decides what is kept. Merge them if that ever bites.
+pub type Jar = Mutex<String>;
 
 /// Text with its variables filled in, and where each part came from.
 #[derive(Default)]
@@ -243,6 +250,8 @@ pub fn prepare(request: &Request, folder: &Path, find: &dyn Fn(&str) -> Option<S
     if multipart && !body.is_empty() {
         body.extend_from_slice(b"\r\n");
     }
+    // One that names its cookies gets exactly those.
+    let cookies = request.cookies && !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
     Ok(Prepared {
         method: request.method.clone(),
         url: encode_url(&fill(&request.url)),
@@ -250,6 +259,7 @@ pub fn prepare(request: &Request, folder: &Path, find: &dyn Fn(&str) -> Option<S
         body,
         follow_redirects: request.follow_redirects,
         insecure: request.insecure,
+        cookies,
         timeout: request.timeout,
     })
 }
@@ -337,6 +347,10 @@ impl Prepared {
         for (name, value) in &self.headers {
             option("header", &header_line(name, value));
         }
+        if self.cookies {
+            option("cookie", &path("cookies"));
+            option("cookie-jar", &path("cookies"));
+        }
         let has_body = !self.body.is_empty();
         if has_body {
             option("data-binary", &format!("@{}", path("request")));
@@ -400,12 +414,16 @@ impl Drop for Folder {
 }
 
 /// Sends a request and waits for the response, or until `cancel` is set. The error says what went wrong.
-pub fn send(prepared: &Prepared, cancel: &AtomicBool) -> Result<Response, String> {
+pub fn send(prepared: &Prepared, jar: &Jar, cancel: &AtomicBool) -> Result<Response, String> {
     let failed = |error: std::io::Error| format!("Could not run curl: {error}");
     let folder = Folder::new().map_err(failed)?;
     if !prepared.body.is_empty() {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(folder.0.join("request"));
         file.as_mut().map_err(|error| error.to_string())?.write_all(&prepared.body).map_err(failed)?;
+    }
+    if prepared.cookies {
+        let cookies = jar.lock().map_err(|error| error.to_string())?.clone();
+        fs::write(folder.0.join("cookies"), cookies).map_err(failed)?;
     }
     // Options go through stdin: arguments, and the tokens in them, would show up in every process list.
     let mut child = Command::new("curl")
@@ -448,6 +466,11 @@ pub fn send(prepared: &Prepared, cancel: &AtomicBool) -> Result<Response, String
         response.body = fs::read(folder.0.join("body")).unwrap_or_default();
     }
     read_details(&written, &mut response);
+    if prepared.cookies
+        && let (Ok(cookies), Ok(mut jar)) = (fs::read_to_string(folder.0.join("cookies")), jar.lock())
+    {
+        *jar = cookies;
+    }
     Ok(response)
 }
 
@@ -597,7 +620,7 @@ pub mod tests {
     use std::net::TcpListener;
 
     /// A server that answers every request with what it received. `/slow` never answers, `/moved` redirects,
-    /// `/missing` is a 404.
+    /// `/missing` is a 404, `/login` sets a cookie.
     pub fn echo_server() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -628,6 +651,11 @@ pub mod tests {
                             stream,
                             "HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         )
+                    } else if head.contains(" /login") {
+                        write!(
+                            stream,
+                            "HTTP/1.1 204 No Content\r\nSet-Cookie: session=abc; HttpOnly\r\nConnection: close\r\n\r\n"
+                        )
                     } else if head.contains(" /missing") {
                         write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     } else if head.contains(" /json") {
@@ -657,7 +685,7 @@ pub mod tests {
             _ => dynamic(name),
         };
         let prepared = prepare(&parse("x.http", text).requests[0], Path::new("/"), &find)?;
-        send(&prepared, &AtomicBool::new(false))
+        send(&prepared, &Jar::default(), &AtomicBool::new(false))
     }
 
     #[test]
@@ -701,6 +729,29 @@ pub mod tests {
         assert_eq!((moved.status, moved.redirects), (201, 1));
         assert!(moved.text().unwrap().starts_with("GET /new"));
         assert_eq!(get("# @no-redirect\nGET {{host}}/moved").status, 302);
+    }
+
+    #[test]
+    fn keeps_cookies() {
+        let host = echo_server();
+        let jar = Jar::default();
+        let get = |text: &str| {
+            let request = &parse("x.http", &text.replace("HOST", &host)).requests[0];
+            let prepared = prepare(request, Path::new("/"), &|_| None).unwrap();
+            send(&prepared, &jar, &AtomicBool::new(false)).unwrap().text().unwrap()
+        };
+        assert!(!get("GET HOST/a").contains("Cookie"));
+        get("# @no-cookie-jar\nGET HOST/login");
+        assert!(!get("GET HOST/a").contains("Cookie"));
+        get("GET HOST/login");
+        assert!(get("GET HOST/a").contains("Cookie: session=abc"));
+        // Still there after a response without any.
+        assert!(get("GET HOST/a").contains("Cookie: session=abc"));
+        assert!(!get("# @no-cookie-jar\nGET HOST/a").contains("Cookie"));
+        let own = get("GET HOST/a\nCookie: mine=1");
+        assert!(own.contains("Cookie: mine=1") && !own.contains("session"), "{own}");
+        // Other hosts do not get them.
+        assert!(!get(&format!("GET {}/a", host.replace("127.0.0.1", "localhost"))).contains("Cookie"));
     }
 
     #[test]

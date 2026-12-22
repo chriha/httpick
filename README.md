@@ -38,6 +38,7 @@ Press `?` for all keys. The important ones:
 | `enter` | Send the request |
 | `s` | Set the variables of this request |
 | `E` | Switch environment |
+| `C` | Forget the cookies of this environment |
 | `i` | Edit the request in `$VISUAL` or `$EDITOR`, or else Vim, at the cursor |
 | `tab`, `1` to `4` | Body, Headers, Request, Timing |
 | `a` | Send the request again whenever it changes in its file |
@@ -58,7 +59,10 @@ appends it to the file of the selected request.
 With `a`, httpick sends the request again as soon as you save a change to it or to its variables. It does not where a
 value is missing or the environment wants a confirmation, and it stops if the method or the environment changes.
 
-Responses are only kept in memory, and gone when you quit.
+Cookies go along with later requests, separately for each environment. Not with a request that has a `Cookie` header or
+a `# @no-cookie-jar` comment, and not with "Copy as cURL".
+
+Responses and cookies are only kept in memory, and gone when you quit.
 
 ## Variables
 
@@ -134,10 +138,11 @@ anything but GET, HEAD, and OPTIONS needs `--yes`.
 ## What works in .http files
 
 Requests separated by `###`, names, headers, bodies, bodies from a file (`< ./body.json`), URLs over several lines,
-`@name = value`, and the comments `# @name`, `# @no-redirect`, `# @insecure`, and `# @timeout`.
+`@name = value`, and the comments `# @name`, `# @no-redirect`, `# @insecure`,
+`# @no-cookie-jar`, and `# @timeout`.
 
-Not yet: scripts (`< {% %}` and `> {% %}` are skipped, and httpick says so), cookies kept between requests, WebSocket,
-gRPC, and GraphQL requests.
+Not yet: scripts (`< {% %}` and `> {% %}` are skipped, and httpick says so), WebSocket, gRPC, and
+GraphQL requests.
 
 ## License
 
