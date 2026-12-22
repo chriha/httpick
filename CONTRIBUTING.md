@@ -7,6 +7,8 @@ Bug reports and pull requests are welcome. For a larger change, please open an i
 cargo run -- examples
 ```
 
+`make build-dev` puts your build into `~/.local/bin` as `httpick-dev`, to try it in other projects.
+
 Before you open a pull request:
 
 ```sh

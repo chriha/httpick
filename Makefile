@@ -1,10 +1,16 @@
 PREFIX ?= $(HOME)/.local
 OPENTUI := vendor/opentui-native/libopentui.a
 
-.PHONY: install uninstall release
+.PHONY: install build-dev uninstall release
 
 install: $(OPENTUI)
 	cargo install --locked --path . --root "$(PREFIX)" --no-track --force
+
+# Next to an installed httpick, as httpick-dev. It is a link, so every later `cargo build` updates it too.
+build-dev: $(OPENTUI)
+	cargo build --locked
+	mkdir -p "$(PREFIX)/bin"
+	ln -sf "$(CURDIR)/target/debug/httpick" "$(PREFIX)/bin/httpick-dev"
 
 uninstall:
 	rm -f "$(PREFIX)/bin/httpick"
