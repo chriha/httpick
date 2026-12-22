@@ -1,3 +1,4 @@
+mod curl;
 mod env;
 mod http;
 mod json;

@@ -49,6 +49,9 @@ Press `?` for all keys. The important ones:
 The response and the request have a cursor that moves as in Vim: `h j k l w b e 0 $ g G`. Select with `v` or `V` and
 copy with `y`. `Y` copies everything.
 
+To add a request, paste a `curl` command, such as "Copy as cURL" in the browser's developer tools. httpick asks, then
+appends it to the file of the selected request.
+
 Responses are only kept in memory, and gone when you quit.
 
 ## Variables

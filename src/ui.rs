@@ -1,5 +1,6 @@
 //! The whole interface: requests on the left; the selected request, its response, or the editor on the right.
 
+use crate::curl;
 use crate::env::{Found, Source, Store};
 use crate::http::{self, Request};
 use crate::send::{self, Filled, PHASES, Response};
@@ -10,6 +11,7 @@ use opentui::input::KeyEventKind;
 use opentui::prelude::*;
 use opentui::syntax::{SyntaxTheme, highlight};
 use std::cell::{Cell, RefCell};
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -35,6 +37,7 @@ const KEYS: &[(&str, &str)] = &[
     ("tab", "Next view, 1 to 4 pick one"),
     ("esc", "Cancel, clear, or go back to the requests"),
     ("< >", "Older or newer response"),
+    ("paste", "Add a curl command as a request"),
     ("d", "Compare the response with the one before it"),
     ("c", "Copy the request as cURL"),
     ("z", "Hide or show the requests"),
@@ -139,6 +142,8 @@ enum Confirmed {
     SendFirst { first: u64, then: u64 },
     /// Send exactly what was asked about, even if the file has changed since.
     Send { id: u64, prepared: send::Prepared, environment: String },
+    /// Append a request to a file of the project.
+    Add { file: String, text: String },
 }
 
 /// What keeps a request from being sent.
@@ -221,6 +226,8 @@ pub struct Ui {
     reveal: Cell<bool>,
     overlay: RefCell<Option<Overlay>>,
     toast: Cell<Option<TimerId>>,
+    /// A file whose last request was just added, to select it once it is read.
+    added: RefCell<Option<String>>,
     /// Requests sent for others: each id with the one that waits for its response.
     waiting: RefCell<Vec<(u64, u64)>>,
     spinner: RefCell<Option<AnimationTick>>,
@@ -288,6 +295,7 @@ impl Ui {
             reveal: Cell::new(false),
             overlay: RefCell::default(),
             toast: Cell::new(None),
+            added: RefCell::default(),
             waiting: RefCell::default(),
             spinner: RefCell::default(),
             frame: Cell::new(0),
@@ -405,6 +413,8 @@ impl Ui {
         let ui = self.clone();
         self.app.on_message(move |_, finished: &Finished| ui.finish(finished));
         let ui = self.clone();
+        self.app.on_paste(move |_, text| ui.paste(text));
+        let ui = self.clone();
         self.app.on_resize(move |_, _, _| ui.arrange());
         let ui = self.clone();
         self.app.on_layout_changed(move |_, _, _| {
@@ -490,6 +500,7 @@ impl Ui {
         }
         *self.project.borrow_mut() = project;
         self.fill_list();
+        self.select_added();
         self.show_environment();
         self.show_request();
         if self.toast.get().is_none() {
@@ -1381,6 +1392,62 @@ impl Ui {
         }
     }
 
+    // Adding requests.
+
+    /// Takes a pasted curl command, wherever no text field is waiting for the text.
+    fn paste(self: &Rc<Self>, text: &str) {
+        let is_command = text.trim_start().strip_prefix("curl").is_some_and(|rest| rest.starts_with([' ', '\\', '\t']));
+        if !is_command || self.loading.get() || self.editing.get() || self.overlay.borrow().is_some() {
+            return;
+        }
+        let text = match curl::import(text) {
+            Ok(text) => text,
+            Err(problem) => return self.toast(&format!("Could not add the curl command: {problem}")),
+        };
+        let file = self.entry().map_or("requests.http".into(), |entry| entry.request.file.clone());
+        let secret = ["authorization:", "cookie:", "token", "api-key"].iter().any(|word| {
+            text.to_lowercase().lines().take_while(|line| !line.is_empty()).any(|line| line.contains(word))
+        });
+        let warning = if secret { "\n\nIt seems to hold credentials. Do not commit them." } else { "" };
+        let request = text.lines().find(|line| !line.starts_with('#')).unwrap_or_default();
+        self.confirm(&format!("Add this to {file}?"), &format!("{request}{warning}"), Confirmed::Add { file, text });
+    }
+
+    fn add(self: &Rc<Self>, file: String, text: &str) {
+        let path = self.root.join(&file);
+        let added =
+            std::fs::OpenOptions::new().read(true).append(true).create(true).open(&path).and_then(|mut opened| {
+                let mut before = Vec::new();
+                opened.read_to_end(&mut before)?;
+                let gap = match before.last() {
+                    None => "",
+                    Some(b'\n') => "\n",
+                    Some(_) => "\n\n",
+                };
+                opened.write_all(format!("{gap}###\n{text}").as_bytes())
+            });
+        match added {
+            Ok(()) => {
+                self.toast(&format!("Added to {file}"));
+                *self.added.borrow_mut() = Some(file);
+            }
+            Err(error) => self.toast(&format!("Could not write to {file}: {error}")),
+        }
+    }
+
+    fn select_added(self: &Rc<Self>) {
+        let Some(file) = self.added.take() else { return };
+        let last = self.entries.borrow().iter().rev().find(|entry| entry.request.file == file).map(|entry| entry.id);
+        match last {
+            Some(id) => {
+                self.clear_filter();
+                self.select(Some(id));
+            }
+            // Something else changed first.
+            None => *self.added.borrow_mut() = Some(file),
+        }
+    }
+
     // The editor.
 
     /// Opens the request's file in the user's editor, on the character under the cursor if the request shows.
@@ -1640,6 +1707,7 @@ impl Ui {
                 self.select(Some(first));
                 self.send();
             }
+            Confirmed::Add { file, text } => self.add(file, &text),
             Confirmed::Send { id, prepared, environment } => {
                 let entry = self.entries.borrow().iter().find(|entry| entry.id == id).cloned();
                 if let Some(entry) = entry {
@@ -2077,6 +2145,39 @@ mod tests {
             test.ui.set_run(&entry, Run::Done(shown));
         }
         assert_eq!(entry.answers.borrow().len(), KEPT);
+    }
+
+    #[test]
+    fn adds_a_pasted_curl_command() {
+        let test = start("paste", 130);
+        let file = test.folder.join("project/api/horses.http");
+        let before = fs::read_to_string(&file).unwrap();
+        test.app.paste("curl -F a=b http://x/");
+        test.expect("does not know curl's option -F");
+        test.app.paste("something else");
+        assert!(test.ui.overlay.borrow().is_none());
+
+        let command = "curl 'http://example.com/pasted' -H 'Authorization: Bearer x' -d a=1";
+        test.app.paste(command);
+        test.expect("Add this to api/horses.http?");
+        test.expect("credentials");
+        test.press("escape");
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+
+        // The same from the right side, where the text must not end up in the view either.
+        test.press("3");
+        test.app.paste(command);
+        test.press("y");
+        assert!(
+            fs::read_to_string(&file).unwrap().starts_with(&format!("{before}\n###\nPOST http://example.com/pasted\n"))
+        );
+        let selected = || test.ui.entry().unwrap().request.title() == "/pasted";
+        assert!(test.app.wait_until(Duration::from_secs(10), selected), "{}", test.screen());
+
+        // In a text field it is just text.
+        test.press("escape /");
+        test.app.paste("curl http://x/");
+        assert!(test.ui.overlay.borrow().is_none());
     }
 
     #[test]
