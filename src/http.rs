@@ -176,6 +176,19 @@ fn request_line(line: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Splits `login.response.body.$.token` into the request it names and what to take from the response.
+pub fn reference(name: &str) -> Option<(&str, &str)> {
+    let (request, what) = name.split_once(".response.")?;
+    (what == "body" || what.starts_with("body.") || what.starts_with("headers.")).then_some((request.trim(), what))
+}
+
+/// Which request a name means in `file`: one of the same file, else the only one with that name in the project.
+pub fn named<'a>(requests: impl Iterator<Item = &'a Request> + Clone, file: &str, name: &str) -> Option<usize> {
+    let mut all = requests.clone().enumerate().filter(|(_, request)| request.name == name);
+    let same_file = all.clone().find(|(_, request)| request.file == file);
+    same_file.or_else(|| all.next().filter(|_| all.next().is_none())).map(|(index, _)| index)
+}
+
 /// The `{{name}}` placeholders in a text, with their byte ranges.
 pub fn placeholders(text: &str) -> Vec<(&str, Range<usize>)> {
     let mut found = Vec::new();
@@ -250,6 +263,23 @@ https://example.com/no-method
 
         assert_eq!((third.method.as_str(), third.title()), ("GET", "/no-method"));
         assert!(third.has_script);
+    }
+
+    #[test]
+    fn finds_named_requests() {
+        assert_eq!(reference("log in.response.body.$.a.b"), Some(("log in", "body.$.a.b")));
+        assert_eq!(reference("a.response.headers.X-Id"), Some(("a", "headers.X-Id")));
+        assert_eq!([reference("a.response.time"), reference("token")], [None, None]);
+
+        let requests: Vec<Request> = [("a.http", "### login"), ("b.http", "### login"), ("b.http", "### only")]
+            .iter()
+            .flat_map(|(file, name)| parse(file, &format!("{name}\nGET http://x/")).requests)
+            .collect();
+        let named = |file, name| named(requests.iter(), file, name);
+        assert_eq!([named("a.http", "login"), named("b.http", "login")], [Some(0), Some(1)]);
+        assert_eq!(named("a.http", "only"), Some(2));
+        // Two files have one, so guessing could send the wrong token.
+        assert_eq!([named("c.http", "login"), named("a.http", "missing")], [None, None]);
     }
 
     #[test]

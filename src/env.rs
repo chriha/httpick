@@ -35,6 +35,8 @@ pub enum Source {
     /// An `@name = value` line in the `.http` file.
     Request,
     Environment,
+    /// Taken from the response to another request.
+    Response,
 }
 
 #[derive(Clone, PartialEq, Debug)]

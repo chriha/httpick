@@ -22,6 +22,7 @@ Never commit real tokens, hostnames, or customer data, not even in tests. Use `e
 | File | What it does |
 | --- | --- |
 | `src/http.rs` | Reads `.http` files |
+| `src/json.rs` | Picks values out of JSON responses |
 | `src/env.rs` | Reads `httpick.env.yaml`, stores changed values, `httpick init` |
 | `src/watch.rs` | Finds files and notices changes |
 | `src/send.rs` | Fills in variables, sends through curl |

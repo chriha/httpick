@@ -1,7 +1,7 @@
 //! The whole interface: requests on the left; the selected request, its response, or the editor on the right.
 
 use crate::env::{Found, Source, Store};
-use crate::http::Request;
+use crate::http::{self, Request};
 use crate::send::{self, Filled, PHASES, Response};
 use crate::theme::{method_color, status_color};
 use crate::viewer::{Outcome, Viewer};
@@ -66,8 +66,15 @@ enum Pane {
     Content,
 }
 
-/// A response with its body as text, laid out off the UI thread.
-type Shown = Arc<(Response, Option<String>)>;
+type Shown = Arc<Answer>;
+
+struct Answer {
+    response: Response,
+    /// The body as text, laid out off the UI thread.
+    text: Option<String>,
+    /// Where it came from. Its values are of no use anywhere else.
+    environment: String,
+}
 
 #[derive(Clone, Default)]
 enum Run {
@@ -109,6 +116,25 @@ enum Overlay {
     /// Shows something, or handles its own keys.
     Plain(View),
     Variables(View, Vec<Field>, AfterSaving),
+    /// Asks before doing something.
+    Confirm(View, Confirmed),
+}
+
+/// What to do after a yes.
+#[derive(Clone)]
+enum Confirmed {
+    /// Send the request `first`, then the one `then` that needs its response.
+    SendFirst { first: u64, then: u64 },
+}
+
+/// What keeps a request from being sent.
+enum Obstacle {
+    /// A variable without a value.
+    Variable(String),
+    /// It needs the response of the request with this id. The text says why.
+    Response(u64, String),
+    /// Nothing the user can answer in a dialog.
+    Other(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -177,6 +203,8 @@ pub struct Ui {
     reveal: Cell<bool>,
     overlay: RefCell<Option<Overlay>>,
     toast: Cell<Option<TimerId>>,
+    /// Requests sent for others: each id with the one that waits for its response.
+    waiting: RefCell<Vec<(u64, u64)>>,
     spinner: RefCell<Option<AnimationTick>>,
     frame: Cell<usize>,
     /// The project is not there yet, and the startup screen shows.
@@ -240,6 +268,7 @@ impl Ui {
             reveal: Cell::new(false),
             overlay: RefCell::default(),
             toast: Cell::new(None),
+            waiting: RefCell::default(),
             spinner: RefCell::default(),
             frame: Cell::new(0),
             loading: Cell::new(true),
@@ -458,9 +487,22 @@ impl Ui {
     }
 
     fn find(&self, request: &Request, name: &str) -> Option<Found> {
+        if let Some((from, what)) = http::reference(name) {
+            let from = self.named(request, from)?;
+            let Run::Done(answer) = &*from.run.borrow() else { return None };
+            let value = answer.response.pick(what).filter(|_| answer.environment == self.store.borrow().environment)?;
+            return Some(Found { value, scope: String::new(), source: Source::Response });
+        }
         let project = self.project.borrow();
         let in_file = project.variables.get(&request.file).map_or(&[][..], Vec::as_slice);
         self.store.borrow().find(&project.environments, in_file, &request.file, name)
+    }
+
+    /// The request that a `{{name.response.…}}` in `request` means.
+    fn named(&self, request: &Request, name: &str) -> Option<Rc<Entry>> {
+        let entries = self.entries.borrow();
+        let index = http::named(entries.iter().map(|entry| &entry.request), &request.file, name)?;
+        Some(entries[index].clone())
     }
 
     fn original(&self, request: &Request, name: &str) -> Option<Found> {
@@ -588,6 +630,7 @@ impl Ui {
             cancel.store(true, Ordering::Relaxed);
             if let Some(entry) = self.entry() {
                 self.set_run(&entry, Run::Unsent);
+                self.waiting.borrow_mut().clear();
             }
             self.toast("Canceled");
         } else if self.pane.get() == Pane::List {
@@ -731,9 +774,10 @@ impl Ui {
             match &*entry.run.borrow() {
                 Run::Unsent => row.status.set_text(""),
                 Run::Sending { .. } => row.status.set_text(SPINNER[self.frame.get()]).fg(theme.accent),
-                Run::Done(shown) => {
-                    row.status.set_text(shown.0.status.to_string()).fg(status_color(&theme, shown.0.status))
-                }
+                Run::Done(shown) => row
+                    .status
+                    .set_text(shown.response.status.to_string())
+                    .fg(status_color(&theme, shown.response.status)),
                 Run::Failed(_) => row.status.set_text("ERR").fg(theme.error),
             };
         }
@@ -783,7 +827,7 @@ impl Ui {
                 "   esc cancels".fg(theme.muted),
             ]),
             Run::Done(shown) => {
-                let response = &shown.0;
+                let response = &shown.response;
                 phases = Some(response.phases);
                 let skipped = self.entry().is_some_and(|entry| entry.request.has_script);
                 self.status.set_text([
@@ -849,23 +893,25 @@ impl Ui {
             (_, Run::Unsent) => note("Nothing yet. Press enter to send the request.".into()),
             (_, Run::Sending { .. }) => note("Waiting for the response.".into()),
             (_, Run::Failed(message)) => self.viewer.show(message, None, Vec::new(), None),
-            (Tab::Body, Run::Done(shown)) => match &shown.1 {
-                _ if shown.0.body.is_empty() => note("The response has no body.".into()),
+            (Tab::Body, Run::Done(shown)) => match &shown.text {
+                _ if shown.response.body.is_empty() => note("The response has no body.".into()),
                 None => note(format!(
                     "The body is not text, so it is not shown. It has {}.",
-                    size(shown.0.body.len() as u64)
+                    size(shown.response.body.len() as u64)
                 )),
-                Some(text) => self.viewer.show(text.clone(), shown.0.is_json().then_some("json"), Vec::new(), Some(1)),
+                Some(text) => {
+                    self.viewer.show(text.clone(), shown.response.is_json().then_some("json"), Vec::new(), Some(1))
+                }
             },
             (Tab::Headers, Run::Done(shown)) => {
                 let mut content = Marked::default();
-                for (name, value) in &shown.0.headers {
+                for (name, value) in &shown.response.headers {
                     content.push(&format!("{name}: "), Some(Style::new().fg(theme.focus)));
                     content.push(&format!("{value}\n"), None);
                 }
                 self.viewer.show(content.text, None, content.marks, Some(1));
             }
-            (Tab::Timing, Run::Done(shown)) => self.show_timing(&shown.0),
+            (Tab::Timing, Run::Done(shown)) => self.show_timing(&shown.response),
         }
         self.show_search();
     }
@@ -1050,21 +1096,29 @@ impl Ui {
             return;
         }
         let request = &entry.request;
-        let names = send::variables(request, &|name| self.find(request, name));
-        if let Some(missing) = names.iter().find(|name| self.find(request, name).is_none()) {
-            return self.set_variables(Some(missing), AfterSaving::Send);
+        match self.obstacle(&entry) {
+            None => {}
+            Some(Obstacle::Variable(missing)) => return self.set_variables(Some(&missing), AfterSaving::Send),
+            Some(Obstacle::Response(first, why)) => {
+                return self.confirm(
+                    "Send another request first",
+                    &why,
+                    Confirmed::SendFirst { first, then: entry.id },
+                );
+            }
+            Some(Obstacle::Other(message)) => return self.fail(&entry, message),
         }
         let prepared = match self.prepare(request) {
             Ok(prepared) => prepared,
-            Err(message) => return self.set_run(&entry, Run::Failed(message)),
+            Err(message) => return self.fail(&entry, message),
         };
         let cancel = Arc::new(AtomicBool::new(false));
         self.set_run(&entry, Run::Sending { since: Instant::now(), cancel: cancel.clone() });
-        let (proxy, id) = (self.app.proxy(), entry.id);
+        let (proxy, id, environment) = (self.app.proxy(), entry.id, self.store.borrow().environment.clone());
         std::thread::spawn(move || {
             let result = send::send(&prepared, &cancel).map(|response| {
                 let text = response.text();
-                Arc::new((response, text))
+                Arc::new(Answer { response, text, environment })
             });
             // The app may be gone by now, and nobody waits for the answer then.
             let _ = proxy.send(Finished { id, cancel, result });
@@ -1072,6 +1126,40 @@ impl Ui {
         if self.app.size().0 < NARROW {
             self.set_pane(Pane::Content);
         }
+    }
+
+    fn obstacle(&self, entry: &Entry) -> Option<Obstacle> {
+        let request = &entry.request;
+        let names = send::variables(request, &|name| self.find(request, name));
+        let missing = names.into_iter().filter(|name| self.find(request, name).is_none());
+        let (responses, variables): (Vec<_>, Vec<_>) = missing.partition(|name| http::reference(name).is_some());
+        if let Some(name) = variables.into_iter().next() {
+            return Some(Obstacle::Variable(name));
+        }
+        let name = responses.first()?;
+        let (from, what) = http::reference(name)?;
+        let Some(first) = self.named(request, from) else {
+            return Some(Obstacle::Other(format!(
+                "{{{{{name}}}}} needs one request named “{from}” in this file, or a single one in the project."
+            )));
+        };
+        // `waiting` holds who waits for whom, so a request found there would wait for itself.
+        let circular = first.id == entry.id || self.waiting.borrow().iter().any(|(_, then)| *then == first.id);
+        if circular {
+            return Some(Obstacle::Other(format!(
+                "“{from}” needs the response to this request, and the other way round."
+            )));
+        }
+        let why = match &*first.run.borrow() {
+            Run::Done(answer) if answer.environment == self.store.borrow().environment => {
+                format!("“{from}” answered {}, but its response has no {what}. Send it again?", answer.response.status)
+            }
+            Run::Sending { .. } => {
+                return Some(Obstacle::Other(format!("Still waiting for the response to “{from}”.")));
+            }
+            _ => format!("This request needs the response to “{from}”. Send that first?"),
+        };
+        Some(Obstacle::Response(first.id, why))
     }
 
     fn prepare(&self, request: &Request) -> Result<send::Prepared, String> {
@@ -1090,7 +1178,32 @@ impl Ui {
             matches!(&*entry.run.borrow(), Run::Sending { cancel, .. } if Arc::ptr_eq(cancel, &finished.cancel));
         if current {
             let run = finished.result.clone().map_or_else(Run::Failed, Run::Done);
+            let answered = matches!(run, Run::Done(_));
             self.set_run(&entry, run);
+            self.send_waiting(entry.id, answered);
+        }
+    }
+
+    /// Shows why a request could not be sent. Whatever waited for it is not sent either.
+    fn fail(self: &Rc<Self>, entry: &Rc<Entry>, message: String) {
+        self.waiting.borrow_mut().clear();
+        self.set_run(entry, Run::Failed(message));
+    }
+
+    /// Goes on with the request that waited for the response to `id`.
+    fn send_waiting(self: &Rc<Self>, id: u64, answered: bool) {
+        let at = self.waiting.borrow().iter().position(|(first, _)| *first == id);
+        let Some((_, then)) = at.map(|at| self.waiting.borrow_mut().remove(at)) else { return };
+        let busy = self.selected.get() != Some(id) || self.editing.get() || self.overlay.borrow().is_some();
+        if answered && !busy {
+            self.select(Some(then));
+            self.send();
+        } else {
+            // Whoever moved on does not want to be pulled back, and without the response there is nothing to send.
+            self.waiting.borrow_mut().clear();
+            if answered {
+                self.toast("The request that waited was not sent");
+            }
         }
     }
 
@@ -1130,8 +1243,8 @@ impl Ui {
 
     fn copy_body(self: &Rc<Self>) {
         match self.run() {
-            Run::Done(shown) if shown.1.as_ref().is_some_and(|text| !text.is_empty()) => {
-                self.copy(shown.1.as_deref().unwrap_or_default(), "Copied the response body");
+            Run::Done(shown) if shown.text.as_ref().is_some_and(|text| !text.is_empty()) => {
+                self.copy(shown.text.as_deref().unwrap_or_default(), "Copied the response body");
             }
             _ => self.toast("There is no response body to copy"),
         }
@@ -1208,7 +1321,9 @@ impl Ui {
     fn set_variables(self: &Rc<Self>, first: Option<&str>, after: AfterSaving) {
         let Some(entry) = self.entry() else { return };
         let (request, app, theme) = (&entry.request, &self.app, self.theme);
-        let names = send::variables(request, &|name| self.find(request, name));
+        let mut names = send::variables(request, &|name| self.find(request, name));
+        // Those come from sending the other request.
+        names.retain(|name| http::reference(name).is_none());
         if names.is_empty() {
             return self.toast("This request has no variables");
         }
@@ -1223,7 +1338,7 @@ impl Ui {
                 None => "not set".fg(theme.error),
                 Some(Source::Changed) => "changed".fg(theme.accent),
                 Some(Source::Request) => "from the file".fg(theme.muted),
-                Some(Source::Environment) => "environment".fg(theme.muted),
+                Some(Source::Environment | Source::Response) => "environment".fg(theme.muted),
             };
             let input = Input::new(app).max_length(100_000).bind("ctrl+v", EditorAction::Paste).grow(1.0);
             input.set_value(found.map(|found| found.value).unwrap_or_default());
@@ -1289,9 +1404,14 @@ impl Ui {
         }
         let ready = send::variables(request, &|name| self.find(request, name))
             .iter()
-            .all(|name| self.find(request, name).is_some());
+            .all(|name| http::reference(name).is_some() || self.find(request, name).is_some());
         if after == AfterSaving::Send {
-            if ready { self.send() } else { self.toast("Not sent: a variable is not set") }
+            if ready {
+                self.send();
+            } else {
+                self.waiting.borrow_mut().clear();
+                self.toast("Not sent: a variable is not set");
+            }
         }
     }
 
@@ -1304,6 +1424,21 @@ impl Ui {
             _ => 0,
         };
         let mut reset = None;
+        let confirmed = match &*self.overlay.borrow() {
+            Some(Overlay::Confirm(_, confirmed)) => Some(confirmed.clone()),
+            _ => None,
+        };
+        if let Some(confirmed) = confirmed {
+            // Not enter: whoever presses it twice by accident must not agree to anything.
+            if key.matches("y") {
+                self.close_overlay();
+                self.go_on(confirmed);
+            } else if ["escape", "n", "q"].iter().any(|name| key.matches(*name)) {
+                self.close_overlay();
+                self.waiting.borrow_mut().clear();
+            }
+            return true;
+        }
         match &*self.overlay.borrow() {
             Some(Overlay::Variables(_, fields, _)) => {
                 let at = fields.iter().position(|field| field.input.is_focused()).unwrap_or(0);
@@ -1330,6 +1465,9 @@ impl Ui {
         } else if key.code == KeyCode::Enter {
             self.save_variables();
         } else {
+            if matches!(&*self.overlay.borrow(), Some(Overlay::Variables(..))) {
+                self.waiting.borrow_mut().clear();
+            }
             self.close_overlay();
         }
         true
@@ -1360,8 +1498,32 @@ impl Ui {
         backdrop
     }
 
+    /// Asks a question that `y` answers with yes.
+    fn confirm(&self, title: &str, question: &str, confirmed: Confirmed) {
+        let theme = self.theme;
+        let hint = vec!["y".fg(theme.foreground), " Yes   ".into(), "esc".fg(theme.foreground), " Cancel".into()];
+        let content = View::new(&self.app)
+            .child(&Text::new(&self.app, question))
+            .child(&Text::new(&self.app, hint).fg(theme.muted).margin_edge(Edge::Top, 1));
+        let view = self.overlay_view(title, 76, &content);
+        *self.overlay.borrow_mut() = Some(Overlay::Confirm(view, confirmed));
+        self.app.blur();
+    }
+
+    fn go_on(self: &Rc<Self>, confirmed: Confirmed) {
+        match confirmed {
+            Confirmed::SendFirst { first, then } => {
+                self.waiting.borrow_mut().push((first, then));
+                self.select(Some(first));
+                self.send();
+            }
+        }
+    }
+
     fn close_overlay(&self) {
-        if let Some(Overlay::Plain(view) | Overlay::Variables(view, ..)) = self.overlay.take() {
+        if let Some(Overlay::Plain(view) | Overlay::Variables(view, ..) | Overlay::Confirm(view, _)) =
+            self.overlay.take()
+        {
             view.detach();
         }
         self.set_pane(self.pane.get());
@@ -1672,6 +1834,46 @@ mod tests {
         test.press("ctrl+r enter 3");
         test.expect("{{name}}");
         assert!(!fs::read_to_string(test.folder.join("state/values.yaml")).unwrap().contains("Rex"));
+    }
+
+    #[test]
+    fn sends_what_a_request_needs_first() {
+        let test = start("chain", 130);
+        let file = test.folder.join("project/chain.http");
+        let text = "@id = {{first.response.body.$.id}}\n### first\nGET {{domain}}/json\n\n\
+            ### second\nPOST {{domain}}/new\n\n{{id}} {{first.response.headers.X-Test}}\n\n\
+            ### broken\nGET {{domain}}/{{first.response.body.$.nope}}\n\n### self\nGET {{self.response.body}}\n";
+        fs::write(file, text).unwrap();
+        assert!(test.app.wait_until(Duration::from_secs(10), || test.app.render().text().contains("self")));
+        let choose = |name: &str| {
+            let id = test.ui.entries.borrow().iter().find(|entry| entry.request.name == name).unwrap().id;
+            test.ui.select(Some(id));
+        };
+        choose("second");
+        // Enter alone never agrees.
+        test.press("enter enter");
+        test.expect("needs the response to “first”");
+        test.press("escape");
+        assert!(matches!(test.ui.run(), Run::Unsent) && test.ui.waiting.borrow().is_empty());
+
+        test.press("enter y");
+        let done = || test.ui.entry().unwrap().request.name == "second" && matches!(test.ui.run(), Run::Done(_));
+        assert!(test.app.wait_until(Duration::from_secs(10), done), "{}", test.screen());
+        test.expect("1 yes");
+
+        choose("broken");
+        test.press("enter");
+        test.expect("answered 200, but its response has no body.$.nope");
+        test.press("escape");
+        choose("self");
+        test.press("enter");
+        test.expect("the other way round");
+
+        // A response from one environment is of no use in another.
+        test.press("E down enter");
+        choose("second");
+        test.press("enter");
+        test.expect("needs the response to “first”");
     }
 
     #[test]

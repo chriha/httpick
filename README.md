@@ -59,6 +59,23 @@ If a value is missing, httpick asks for it before it sends the request.
 
 `{{$uuid}}`, `{{$timestamp}}`, `{{$isoTimestamp}}`, `{{$randomInt}}`, and `{{$env.NAME}}` always work.
 
+### Values from other responses
+
+Name a request with `### login` or `# @name login`, and others can use its response:
+
+```http
+### login
+POST {{domain}}/login
+
+### Show me
+GET {{domain}}/me
+Authorization: Bearer {{login.response.body.$.token}}
+```
+
+`body.$.items[0].id` picks a value from JSON, `body` is all of it, and `headers.Location` is a header. The name means a
+request in the same file, or else the only one with that name in the project. If `login` has not been sent yet in this
+environment, httpick asks before it sends it.
+
 ### httpick.env.yaml
 
 One file at the root of the project holds all environments:

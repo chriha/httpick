@@ -2,7 +2,8 @@
 //! proxies, HTTP/2, and the system's certificates.
 
 use crate::env::Found;
-use crate::http::{Request, placeholders};
+use crate::http::{Request, placeholders, reference};
+use crate::json;
 use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{Read, Write};
@@ -54,6 +55,15 @@ impl Response {
             _ => return None,
         };
         Some(if self.is_json() { pretty(&text) } else { text })
+    }
+
+    /// What `{{name.response.…}}` asks for: `body`, `body.*`, `body.$.path`, or `headers.Name`.
+    pub fn pick(&self, what: &str) -> Option<String> {
+        match what.split_once('.') {
+            Some(("headers", name)) => self.header(name).map(str::to_owned),
+            Some(("body", path)) if path != "*" => json::get(std::str::from_utf8(&self.body).ok()?, path),
+            _ => String::from_utf8(self.body.clone()).ok(),
+        }
     }
 }
 
@@ -113,7 +123,11 @@ fn fill_nested(text: &str, find: &dyn Fn(&str) -> Option<String>, depth: u8) -> 
     let mut at = 0;
     for (name, source) in placeholders(text) {
         filled.text += &text[at..source.start];
-        let value = find(name).filter(|_| depth < 8).map(|value| fill_nested(&value, find, depth + 1));
+        let value = find(name).filter(|_| depth < 8).map(|value| match reference(name) {
+            // A server must not get at variables by writing placeholders into its response.
+            Some(_) => Filled { text: value, parts: Vec::new() },
+            None => fill_nested(&value, find, depth + 1),
+        });
         let start = filled.text.len();
         let set = value.as_ref().is_some_and(|value| value.parts.iter().all(|part| part.set));
         filled.text += value.as_ref().map_or(&text[source.clone()], |value| &value.text);
@@ -130,7 +144,7 @@ pub fn variables(request: &Request, find: &dyn Fn(&str) -> Option<Found>) -> Vec
         for (name, _) in placeholders(text) {
             if !name.starts_with('$') && !names.iter().any(|known| known == name) {
                 names.push(name.into());
-                if let Some(found) = find(name) {
+                if let Some(found) = find(name).filter(|_| reference(name).is_none()) {
                     collect(&found.value, find, names);
                 }
             }
@@ -678,6 +692,24 @@ pub mod tests {
         assert_eq!(filled.parts.iter().map(|part| part.set).collect::<Vec<_>>(), [true, false]);
         assert_eq!([0, 5, 15, 22].map(|at| filled.source_of(at)), [0, 2, 9, 16]);
         assert!(!fill("{{loop}}", &find).parts[0].set);
+    }
+
+    #[test]
+    fn takes_values_from_responses() {
+        let response = Response {
+            headers: vec![("Location".into(), "/new".into())],
+            body: br#"{"token": "{{secret}}"}"#.into(),
+            ..Response::default()
+        };
+        assert_eq!(response.pick("headers.location").as_deref(), Some("/new"));
+        assert_eq!(response.pick("body.*"), response.pick("body"));
+        assert_eq!(response.pick("body.$.none"), None);
+        let find = |name: &str| match reference(name) {
+            Some((_, what)) => response.pick(what),
+            None => Some("top secret".into()),
+        };
+        // What a server sends is never filled in itself.
+        assert_eq!(fill("{{a.response.body.$.token}}", &find).text, "{{secret}}");
     }
 
     #[test]
