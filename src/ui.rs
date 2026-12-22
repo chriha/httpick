@@ -39,10 +39,10 @@ const KEYS: &[(&str, &str)] = &[
     ("i", "Edit in Vim, at the cursor"),
     ("tab", "Next view, 1 to 4 pick one"),
     ("esc", "Cancel, clear, or go back to the requests"),
-    ("a", "Send again whenever the request changes in its file"),
+    ("a", "Send again whenever the file changes it"),
     ("< >", "Older or newer response"),
     ("paste", "Add a curl command as a request"),
-    ("|", "Run the response through a command, such as jq"),
+    ("|", "Run the response through a command"),
     ("o", "Open the response in the editor"),
     ("S", "Save the response to a file"),
     ("d", "Compare the response with the one before it"),
@@ -2015,15 +2015,19 @@ impl Ui {
     }
 
     fn show_keys(&self) {
-        let keys = View::new(&self.app);
+        // In a low window it scrolls, rather than leaving keys out.
+        let room = u32::from(self.app.size().1).saturating_sub(4).max(1);
+        let keys = ScrollBox::new(&self.app).height((KEYS.len() as u32).min(room));
         for (key, action) in KEYS {
             let key = Text::new(&self.app, *key).fg(self.theme.accent).width(18);
             let key = if action.is_empty() { key.fg(self.theme.foreground).bold() } else { key };
-            keys.add(&View::new(&self.app).row().height(1).child(&key).child(&Text::new(&self.app, *action)));
+            keys.add(
+                &View::new(&self.app).row().height(1).shrink(0.0).child(&key).child(&Text::new(&self.app, *action)),
+            );
         }
         let view = self.overlay_view("Keys", 68, &keys);
         *self.overlay.borrow_mut() = Some(Overlay::Plain(view));
-        self.app.blur();
+        keys.focus();
     }
 
     fn pick_environment(self: &Rc<Self>) {
@@ -2631,6 +2635,21 @@ mod tests {
         assert!(!test.screen().contains("Not sent yet"));
         test.press("tab");
         test.expect("Not sent yet");
+    }
+
+    #[test]
+    fn shows_every_key_in_a_low_window() {
+        let test = start("keys", 100);
+        test.app.resize(100, 20);
+        test.press("?");
+        test.expect("Send the selected request");
+        assert!(!test.screen().contains("or everything"));
+        for _ in 0..KEYS.len() {
+            test.press("down");
+        }
+        test.expect("or everything");
+        test.press("escape");
+        assert!(test.ui.overlay.borrow().is_none() && test.ui.pane.get() == Pane::List);
     }
 
     #[test]
