@@ -31,3 +31,10 @@ Never commit real tokens, hostnames, or customer data, not even in tests. Use `e
 | `src/run.rs` | `httpick run` |
 | `src/viewer.rs` | Text with a cursor, search, and selection |
 | `src/ui.rs` | Everything else on screen |
+
+## Release
+
+`make release VERSION=0.2.0` on a clean `main` runs the checks, sets the version, tags it, pushes, and creates the
+release on GitHub. It needs [`gh`](https://cli.github.com).
+
+The website is `docs/index.html`. GitHub Pages serves it from `main`.
