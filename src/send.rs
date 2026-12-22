@@ -565,7 +565,8 @@ pub mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
-    /// A server that answers every request with what it received. `/slow` never answers, `/moved` redirects.
+    /// A server that answers every request with what it received. `/slow` never answers, `/moved` redirects,
+    /// `/missing` is a 404.
     pub fn echo_server() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -596,6 +597,8 @@ pub mod tests {
                             stream,
                             "HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                         )
+                    } else if head.contains(" /missing") {
+                        write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     } else if head.contains(" /json") {
                         let json = r#"{"id":1,"name":"Star","tags":["a","b"],"none":{}}"#;
                         write!(

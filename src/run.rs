@@ -1,0 +1,235 @@
+//! `httpick run`: sends one request without the interface, for scripts and CI.
+
+use crate::env::{FILE, Found, Source, Store};
+use crate::http::{self, Request};
+use crate::send::{self, Response};
+use crate::watch::{self, Project};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Options {
+    file: String,
+    name: Option<String>,
+    environment: Option<String>,
+    variables: Vec<(String, String)>,
+}
+
+impl Options {
+    /// Reads what comes after `httpick run`.
+    pub fn parse(arguments: &[String]) -> Result<Self, String> {
+        let mut options = Self::default();
+        let mut arguments = arguments.iter();
+        while let Some(argument) = arguments.next() {
+            let mut value = || arguments.next().cloned().ok_or(format!("{argument} needs a value"));
+            match argument.as_str() {
+                "--name" => options.name = Some(value()?),
+                "--env" => options.environment = Some(value()?),
+                "--var" => {
+                    let variable = value()?;
+                    let (name, value) = variable.split_once('=').ok_or("--var needs name=value")?;
+                    options.variables.push((name.into(), value.into()));
+                }
+                other if other.starts_with('-') => {
+                    return Err(format!("unknown option {other}. Try httpick --help"));
+                }
+                file if options.file.is_empty() => options.file = file.into(),
+                _ => return Err("expected one file. Try httpick --help".into()),
+            }
+        }
+        if options.file.is_empty() {
+            return Err("run needs a file. Try httpick --help".into());
+        }
+        Ok(options)
+    }
+}
+
+struct Runner {
+    root: PathBuf,
+    project: Project,
+    store: Store,
+    variables: Vec<(String, String)>,
+    /// By position in the project's requests.
+    responses: HashMap<usize, Response>,
+}
+
+/// Sends the request, writes the body of the response to `out`, and says on standard error how it went. Returns
+/// whether the server took it, so any status below 400.
+pub fn run(options: Options, out: &mut dyn Write) -> Result<bool, String> {
+    let path = Path::new(&options.file).canonicalize().map_err(|error| format!("{}: {error}", options.file))?;
+    if !path.is_file() {
+        return Err(format!("{} is not a file", options.file));
+    }
+    let root = root(&path);
+    let store = Store::open(&root)?;
+    run_in(root, &path, store, options, out)
+}
+
+fn run_in(root: PathBuf, path: &Path, mut store: Store, options: Options, out: &mut dyn Write) -> Result<bool, String> {
+    let project = watch::load(&root, path);
+    if let Some(problem) = &project.problem {
+        eprintln!("httpick: {problem}");
+    }
+    let names = &project.environments.names;
+    match options.environment {
+        Some(name) if !names.is_empty() && !names.contains(&name) => {
+            return Err(format!("{FILE} has no environment {name}, only {}", names.join(", ")));
+        }
+        Some(name) => store.environment = name,
+        None if names.contains(&store.environment) => {}
+        None => store.environment = names.first().map_or("default", String::as_str).into(),
+    }
+    let file = watch::relative(&root, path);
+    let index = choose(&project.requests, &file, options.name.as_deref())?;
+    let mut runner = Runner { root, project, store, variables: options.variables, responses: HashMap::new() };
+    runner.send(index, &mut Vec::new())?;
+    let response = &runner.responses[&index];
+    out.write_all(&response.body).and_then(|()| out.flush()).map_err(|error| error.to_string())?;
+    Ok(response.status < 400)
+}
+
+/// The nearest folder with an environment file, but not beyond the repository if there is one. Without such a file,
+/// the repository or the file's own folder.
+fn root(file: &Path) -> PathBuf {
+    let folder = file.parent().unwrap_or(Path::new("/"));
+    let repository = watch::repository(folder);
+    let bounded = repository.join(".git").exists();
+    let mut inside = folder.ancestors().take_while(|folder| !bounded || folder.starts_with(&repository));
+    inside.find(|folder| folder.join(FILE).exists()).unwrap_or(&repository).to_path_buf()
+}
+
+fn choose(requests: &[Request], file: &str, name: Option<&str>) -> Result<usize, String> {
+    let in_file = || requests.iter().enumerate().filter(|(_, request)| request.file == file);
+    let matching: Vec<usize> =
+        in_file().filter(|(_, request)| name.is_none_or(|name| request.title() == name)).map(|(at, _)| at).collect();
+    match matching[..] {
+        [index] => Ok(index),
+        [] if in_file().next().is_none() => Err(format!("{file} has no requests")),
+        _ => {
+            let titles: Vec<String> = in_file().map(|(_, request)| format!("  {}", request.title())).collect();
+            let problem = match name {
+                Some(name) if matching.is_empty() => format!("{file} has no request named {name}"),
+                Some(name) => format!("{file} has several requests named {name}"),
+                None => format!("{file} has several requests. Pick one with --name"),
+            };
+            Err(format!("{problem}:\n{}", titles.join("\n")))
+        }
+    }
+}
+
+impl Runner {
+    fn find(&self, request: &Request, name: &str) -> Option<Found> {
+        let given = self.variables.iter().rev().find(|(key, _)| key == name);
+        if let Some((_, value)) = given {
+            let source = Source::Changed;
+            return Some(Found { value: value.clone(), scope: String::new(), source });
+        }
+        if let Some((from, what)) = http::reference(name) {
+            let index = http::named(self.project.requests.iter(), &request.file, from)?;
+            let value = self.responses.get(&index)?.pick(what)?;
+            return Some(Found { value, scope: String::new(), source: Source::Response });
+        }
+        let in_file = self.project.variables.get(&request.file).map_or(&[][..], Vec::as_slice);
+        self.store.find(&self.project.environments, in_file, &request.file, name)
+    }
+
+    /// Sends a request, and before it those whose responses it needs. `waiting` holds the ones that led here.
+    fn send(&mut self, index: usize, waiting: &mut Vec<usize>) -> Result<(), String> {
+        let request = self.project.requests[index].clone();
+        let title = request.title().to_owned();
+        waiting.push(index);
+        // Look again after each response: its values can bring in variables that were out of sight.
+        loop {
+            let names = send::variables(&request, &|name| self.find(&request, name));
+            let missing: Vec<&String> = names.iter().filter(|name| self.find(&request, name).is_none()).collect();
+            if let Some(name) = missing.iter().find(|name| http::reference(name).is_none()) {
+                return Err(format!(
+                    "{title} needs {name}, which is not set in {}. Use --var {name}=…",
+                    self.store.environment
+                ));
+            }
+            let Some((name, (from, what))) = missing.first().and_then(|name| Some((name, http::reference(name)?)))
+            else {
+                break;
+            };
+            let first = http::named(self.project.requests.iter(), &request.file, from).ok_or(format!(
+                "{{{{{name}}}}} needs one request named {from} in {}, or a single one in the project",
+                request.file
+            ))?;
+            if waiting.contains(&first) {
+                return Err(format!("{title} needs the response to {from}, and the other way round"));
+            }
+            if let Some(response) = self.responses.get(&first) {
+                return Err(format!("{from} answered {}, but its response has no {what}", response.status));
+            }
+            self.send(first, waiting)?;
+        }
+        waiting.pop();
+        let path = self.root.join(&request.file);
+        let find = |name: &str| self.find(&request, name).map(|found| found.value).or_else(|| send::dynamic(name));
+        let prepared = send::prepare(&request, path.parent().unwrap_or(&self.root), &find)?;
+        let response =
+            send::send(&prepared, &AtomicBool::new(false)).map_err(|message| format!("{title}: {message}"))?;
+        eprintln!("{title}: {} {}, {:.0} ms", response.status, response.reason, response.total());
+        self.responses.insert(index, response);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn reads_options() {
+        let parse = |text: &str| Options::parse(&text.split(' ').map(str::to_owned).collect::<Vec<_>>());
+        let options = parse("a.http --name x --env stage --var a=1=2").unwrap();
+        assert_eq!((options.file.as_str(), options.name.as_deref()), ("a.http", Some("x")));
+        assert_eq!(options.variables, [("a".into(), "1=2".into())]);
+        for wrong in ["--name x", "a b", "a --nope", "a --name", "a --var x"] {
+            assert!(parse(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn sends_what_is_needed() {
+        let host = send::tests::echo_server();
+        let folder = std::env::temp_dir().join(format!("httpick-run-{}", std::process::id()));
+        // A dot folder is skipped when looking for files, but not when it is asked for.
+        fs::create_dir_all(folder.join(".api")).unwrap();
+        fs::write(folder.join(FILE), format!("local:\n  domain: {host}\nstage:\n")).unwrap();
+        let path = folder.join(".api/x.http");
+        let text = "### login\nGET {{domain}}/json\n\n### show\nGET {{domain}}/me?{{login.response.body.$.name}}\n\n\
+            ### gone\nGET {{domain}}/missing\n\n### a\nGET {{b.response.body}}\n\n### b\nGET {{a.response.body}}\n\n\
+            ### nope\nGET {{login.response.body.$.nope}}\n";
+        fs::write(&path, text).unwrap();
+        let run = |arguments: &str| {
+            let arguments: Vec<String> = format!("x {arguments}").split_whitespace().map(str::to_owned).collect();
+            let store = Store::open_in(folder.join("state")).unwrap();
+            let mut out = Vec::new();
+            let result = run_in(root(&path), &path, store, Options::parse(&arguments)?, &mut out);
+            result.map(|fine| (fine, String::from_utf8(out).unwrap()))
+        };
+        let (fine, body) = run("--name show").unwrap();
+        assert!(fine && body.starts_with("GET /me?Star "), "{body}");
+        assert!(!run("--name gone").unwrap().0);
+        let (_, body) = run(&format!("--name show --env stage --var domain={host}")).unwrap();
+        assert!(body.starts_with("GET /me?Star "), "{body}");
+
+        for (arguments, message) in [
+            ("", "Pick one with --name:\n  login\n  show"),
+            ("--name other", "no request named other"),
+            ("--name show --env prod", "no environment prod, only local, stage"),
+            ("--name login --env stage", "login needs domain, which is not set in stage"),
+            ("--name a", "the other way round"),
+            ("--name nope", "login answered 200, but its response has no body.$.nope"),
+        ] {
+            let error = run(arguments).unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+}

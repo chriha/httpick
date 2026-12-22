@@ -1,6 +1,7 @@
 mod env;
 mod http;
 mod json;
+mod run;
 mod send;
 mod theme;
 mod ui;
@@ -18,14 +19,22 @@ Usage:
   httpick [folder]        Open the requests in a folder, or in the current repository
   httpick init [folder]   Create httpick.env.yaml and its example, and have Git ignore the former.
                           Takes over existing http-client.env.json files.
+  httpick run <file>      Send one request from a file and print the body of the response. Fails if the status is
+                          400 or higher.
+
+Options for run:
+  --name <name>           Which request, if the file has several
+  --env <environment>     Instead of the one chosen in the interface
+  --var <name=value>      Set a variable. Can be used more than once.
 
 Options:
   -h, --help              Show this help
   -V, --version           Show the version";
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+    match start() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("httpick: {error}");
             ExitCode::FAILURE
@@ -33,15 +42,19 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), String> {
+/// Returns whether what was asked for worked out. Errors are what kept httpick from trying.
+fn start() -> Result<bool, String> {
     let mut arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.iter().any(|argument| argument == "-h" || argument == "--help") {
         println!("{HELP}");
-        return Ok(());
+        return Ok(true);
     }
     if arguments.iter().any(|argument| argument == "-V" || argument == "--version") {
         println!("httpick {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return Ok(true);
+    }
+    if arguments.first().is_some_and(|argument| argument == "run") {
+        return run::run(run::Options::parse(&arguments[1..])?, &mut std::io::stdout());
     }
     if let Some(unknown) = arguments.iter().find(|argument| argument.starts_with('-')) {
         return Err(format!("unknown option {unknown}. Try httpick --help"));
@@ -63,9 +76,9 @@ fn run() -> Result<(), String> {
         for line in env::init(&root, &files)? {
             println!("{line}");
         }
-        return Ok(());
+        return Ok(true);
     }
-    open(root).map_err(|error| error.to_string())
+    open(root).map(|()| true).map_err(|error| error.to_string())
 }
 
 fn open(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {

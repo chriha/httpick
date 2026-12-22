@@ -26,6 +26,7 @@ The first run downloads the native part of [OpenTUI](https://github.com/anomalyc
 httpick              # the repository you are in
 httpick path/to/api  # only this folder
 httpick init         # set up an environment file
+httpick run api/users.http --name login --env stage   # send one request and print the response
 ```
 
 Folders that start with a dot are skipped, unless you open one directly: `httpick .requests`.
@@ -96,6 +97,22 @@ stage:
 
 `httpick init` creates it, has Git ignore it, and writes an `httpick.env.yaml.example` with the names but no values.
 Commit the example. If the project has `http-client.env.json` files, as JetBrains IDEs use, their values are taken over.
+
+## In scripts
+
+`httpick run` prints the body of the response to standard output and everything else to standard error. It fails if the
+status is 400 or higher.
+
+```sh
+httpick run api/users.http --name "Show me" | jq .email
+httpick run api/users.http --name "Show me" --var domain=https://example.com
+```
+
+It uses the same values and the same environment as the interface. `--env` picks another one, and `--var` sets single
+values. Where there is no `httpick.env.yaml`, such as in CI, take secrets from the environment with `{{$env.TOKEN}}`:
+`--var` would show them in the process list.
+
+Nobody is there to ask, so requests whose responses are needed are sent first.
 
 ## What works in .http files
 

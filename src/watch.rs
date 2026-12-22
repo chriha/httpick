@@ -38,7 +38,7 @@ pub fn repository(folder: &Path) -> PathBuf {
     folder.ancestors().find(|path| path.join(".git").exists()).unwrap_or(folder).to_path_buf()
 }
 
-fn relative(root: &Path, path: &Path) -> String {
+pub fn relative(root: &Path, path: &Path) -> String {
     path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned()
 }
 
@@ -71,6 +71,15 @@ fn request_files(root: &Path, report: &mut dyn FnMut(Progress)) -> Vec<PathBuf> 
     find(root, &|name| name.ends_with(".http") || name.ends_with(".rest"), &mut |folder, found| {
         report(Progress::Searching { folder: relative(root, folder), found });
     })
+}
+
+/// Loads the project once, with `file` even if it is somewhere [`find`] does not look.
+pub fn load(root: &Path, file: &Path) -> Project {
+    let mut files = request_files(root, &mut |_| {});
+    if !files.iter().any(|found| found == file) {
+        files.push(file.to_path_buf());
+    }
+    read(root, &files, &mut |_| {})
 }
 
 fn read(root: &Path, files: &[PathBuf], report: &mut dyn FnMut(Progress)) -> Project {
