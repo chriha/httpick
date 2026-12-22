@@ -28,6 +28,8 @@ httpick path/to/api  # only this folder
 httpick init         # set up an environment file
 ```
 
+Folders that start with a dot are skipped, unless you open one directly: `httpick .requests`.
+
 Press `?` for all keys. The important ones:
 
 | Key | |

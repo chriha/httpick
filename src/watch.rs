@@ -8,8 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-/// Folders with other people's files in them.
-const SKIPPED: [&str; 8] = [".git", "node_modules", "target", "vendor", "dist", "build", ".venv", "__pycache__"];
+/// Folders with other people's files in them. Those that start with a dot are skipped too.
+const SKIPPED: [&str; 6] = ["node_modules", "target", "vendor", "dist", "build", "__pycache__"];
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Project {
@@ -22,21 +22,42 @@ pub struct Project {
     pub problem: Option<String>,
 }
 
+/// What the first load is doing, for the startup screen. Paths are relative to the project.
+#[derive(Debug, PartialEq)]
+pub enum Progress {
+    /// Looking for request files in `folder`, with `found` so far.
+    Searching { folder: String, found: usize },
+    /// Reading `file`, number `at` of `files`.
+    Reading { file: String, at: usize, files: usize },
+    /// Looking for JetBrains environment files in `folder`.
+    Environments { folder: String },
+}
+
 /// The repository around `folder`, or `folder` itself outside of one.
 pub fn repository(folder: &Path) -> PathBuf {
     folder.ancestors().find(|path| path.join(".git").exists()).unwrap_or(folder).to_path_buf()
 }
 
-/// Files under `root` whose name passes, in order of their paths. Follows no links.
-pub fn find(root: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned()
+}
+
+/// Files under `root` whose name passes, in order of their paths. Follows no links and skips folders that start with
+/// a dot, but `root` itself may be one. Calls `entering` with each folder and the number of files found before it.
+pub fn find(root: &Path, wanted: &dyn Fn(&str) -> bool, entering: &mut dyn FnMut(&Path, usize)) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut folders = vec![root.to_path_buf()];
     while let Some(folder) = folders.pop() {
+        entering(&folder, found.len());
         for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             match entry.file_type() {
-                Ok(kind) if kind.is_dir() && !SKIPPED.contains(&name.as_ref()) => folders.push(entry.path()),
+                Ok(kind) if kind.is_dir() => {
+                    if !name.starts_with('.') && !SKIPPED.contains(&name.as_ref()) {
+                        folders.push(entry.path());
+                    }
+                }
                 Ok(kind) if kind.is_file() && wanted(&name) => found.push(entry.path()),
                 _ => {}
             }
@@ -46,19 +67,18 @@ pub fn find(root: &Path, wanted: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
     found
 }
 
-fn request_files(root: &Path) -> Vec<PathBuf> {
-    find(root, &|name| name.ends_with(".http") || name.ends_with(".rest"))
+fn request_files(root: &Path, report: &mut dyn FnMut(Progress)) -> Vec<PathBuf> {
+    find(root, &|name| name.ends_with(".http") || name.ends_with(".rest"), &mut |folder, found| {
+        report(Progress::Searching { folder: relative(root, folder), found });
+    })
 }
 
-pub fn load(root: &Path) -> Project {
-    read(root, &request_files(root))
-}
-
-fn read(root: &Path, files: &[PathBuf]) -> Project {
+fn read(root: &Path, files: &[PathBuf], report: &mut dyn FnMut(Progress)) -> Project {
     let mut project = Project { files: files.len(), ..Project::default() };
-    for path in files {
+    for (index, path) in files.iter().enumerate() {
+        let name = relative(root, path);
+        report(Progress::Reading { file: name.clone(), at: index + 1, files: files.len() });
         let Ok(bytes) = fs::read(path) else { continue };
-        let name = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
         let file = http::parse(&name, &String::from_utf8_lossy(&bytes));
         project.requests.extend(file.requests);
         project.variables.insert(name, file.variables);
@@ -71,8 +91,13 @@ fn read(root: &Path, files: &[PathBuf]) -> Project {
         if env::is_exposed(root) {
             project.problem = Some(format!("Git does not ignore {}. Run: httpick init", env::FILE));
         }
-    } else if !find(root, &|name| env::JETBRAINS.contains(&name)).is_empty() {
-        project.problem = Some("To use the values in http-client.env.json, run: httpick init".into());
+    } else {
+        let found = find(root, &|name| env::JETBRAINS.contains(&name), &mut |folder, _| {
+            report(Progress::Environments { folder: relative(root, folder) });
+        });
+        if !found.is_empty() {
+            project.problem = Some("To use the values in http-client.env.json, run: httpick init".into());
+        }
     }
     project
 }
@@ -85,15 +110,27 @@ fn stamp(root: &Path, files: &[PathBuf]) -> Stamp {
     paths.map(|path| fs::metadata(path).ok().and_then(|data| Some((data.modified().ok()?, data.len())))).collect()
 }
 
-/// Sends the UI a new [`Project`] whenever a file changes, appears, or goes away.
+/// Loads the project, telling the UI about its [`Progress`], then sends a new [`Project`] whenever a file changes, appears, or goes away.
 //
 // ponytail: polls. Checking known files costs next to nothing, and Linux would need a watch per folder otherwise.
 // Use the `notify` crate if walking a huge repository for new files gets too slow.
 pub fn start(root: PathBuf, proxy: AppProxy) {
     std::thread::spawn(move || {
-        let mut files = request_files(&root);
-        // Empty, so that the first check also reports what changed since the UI loaded.
-        let mut last = Stamp::new();
+        let mut reported: Option<Instant> = None;
+        let mut report = |progress| {
+            // Nobody can read faster than this, and the UI's queue has a limit.
+            if reported.is_none_or(|at| at.elapsed() >= Duration::from_millis(50)) {
+                reported = Some(Instant::now());
+                let _ = proxy.send(progress);
+            }
+        };
+        let mut files = request_files(&root, &mut report);
+        // Taken before reading, so that the first check notices what changes meanwhile.
+        let mut last = stamp(&root, &files);
+        let project = read(&root, &files, &mut report);
+        if proxy.send(project).is_err() {
+            return;
+        }
         let mut next_walk = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
@@ -102,22 +139,49 @@ pub fn start(root: PathBuf, proxy: AppProxy) {
             let gone = now.iter().take(files.len()).any(Option::is_none);
             if gone || Instant::now() >= next_walk {
                 let started = Instant::now();
-                let found = request_files(&root);
+                let found = request_files(&root, &mut |_| {});
                 next_walk = Instant::now() + (started.elapsed() * 20).max(Duration::from_secs(2));
                 if found != files {
                     if gone {
                         std::thread::sleep(Duration::from_millis(100));
                     }
-                    files = request_files(&root);
+                    files = request_files(&root, &mut |_| {});
                     now = stamp(&root, &files);
                 }
             }
             if now != last {
                 last = now;
-                if proxy.send(read(&root, &files)).is_err() {
+                if proxy.send(read(&root, &files, &mut |_| {})).is_err() {
                     return;
                 }
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_dot_folders_and_reports_progress() {
+        let folder = std::env::temp_dir().join(format!("httpick-watch-{}", std::process::id()));
+        // The project itself may be in a dot folder.
+        let root = folder.join(".project");
+        for path in ["api/a.http", ".hidden/b.http", "api/.hidden/deep/c.rest", "vendor/d.http"] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "GET http://x/\n").unwrap();
+        }
+        let mut reports = Vec::new();
+        let files = request_files(&root, &mut |progress| reports.push(progress));
+        let project = read(&root, &files, &mut |progress| reports.push(progress));
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(files, [root.join("api/a.http")]);
+        assert_eq!(project.requests.len(), 1);
+        let searching = |folder: &str| Progress::Searching { folder: folder.into(), found: 0 };
+        let environments = |folder: &str| Progress::Environments { folder: folder.into() };
+        let reading = Progress::Reading { file: "api/a.http".into(), at: 1, files: 1 };
+        assert_eq!(reports, [searching(""), searching("api"), reading, environments(""), environments("api")]);
+    }
 }

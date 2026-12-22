@@ -5,7 +5,7 @@ use crate::http::Request;
 use crate::send::{self, Filled, PHASES, Response};
 use crate::theme::{method_color, status_color};
 use crate::viewer::{Outcome, Viewer};
-use crate::watch::Project;
+use crate::watch::{Progress, Project};
 use opentui::input::KeyEventKind;
 use opentui::prelude::*;
 use opentui::syntax::{SyntaxTheme, highlight};
@@ -179,7 +179,14 @@ pub struct Ui {
     toast: Cell<Option<TimerId>>,
     spinner: RefCell<Option<AnimationTick>>,
     frame: Cell<usize>,
+    /// The project is not there yet, and the startup screen shows.
+    loading: Cell<bool>,
 
+    startup: View,
+    startup_step: Text,
+    startup_path: Text,
+    /// Everything but the startup screen.
+    screen: View,
     sidebar: View,
     filter: Input,
     list: ScrollBox,
@@ -202,7 +209,8 @@ pub struct Ui {
 }
 
 impl Ui {
-    pub fn build(app: &App, root: PathBuf, project: Project, store: Store) -> Rc<Self> {
+    /// Shows the startup screen until the first [`Project`] arrives.
+    pub fn build(app: &App, root: PathBuf, store: Store) -> Rc<Self> {
         let theme = app.theme();
         let text = |content: &str| Text::new(app, content).wrap(WrapMode::None).truncate(true);
         let tabs: Vec<Text> = TABS.iter().map(|(_, name)| text(name)).collect();
@@ -234,6 +242,11 @@ impl Ui {
             toast: Cell::new(None),
             spinner: RefCell::default(),
             frame: Cell::new(0),
+            loading: Cell::new(true),
+            startup: View::new(app).grow(1.0).justify(Justify::Center).align_items(Align::Center),
+            startup_step: text("Searching for .http and .rest files"),
+            startup_path: text("").fg(theme.muted),
+            screen: View::new(app).grow(1.0).visible(false),
             sidebar: View::new(app).bg(theme.surface),
             filter: input("Filter requests"),
             list: ScrollBox::new(app).grow(1.0),
@@ -257,8 +270,6 @@ impl Ui {
         });
         ui.lay_out();
         ui.connect();
-        ui.load(project);
-        ui.set_pane(Pane::List);
         ui
     }
 
@@ -287,7 +298,23 @@ impl Ui {
             .add(&tabs)
             .add(&self.viewer.view)
             .add(&self.search_row);
-        app.root()
+        let startup = View::new(app)
+            .width(Length::percent(100.0))
+            .max_width(72)
+            .padding_x(2)
+            .child(&Text::new(app, "httpick").fg(theme.accent).bold())
+            .child(
+                &Text::new(app, self.root.display().to_string())
+                    .wrap(WrapMode::None)
+                    .truncate(true)
+                    .fg(theme.muted)
+                    .margin_edge(Edge::Bottom, 1),
+            )
+            .child(&self.startup_step)
+            .child(&self.startup_path);
+        self.startup.add(&startup);
+        app.root().add(&self.startup).add(&self.screen);
+        self.screen
             .add(&top)
             .add(&View::new(app).row().grow(1.0).child(&self.sidebar).child(&self.main).child(&self.editor))
             .add(&line().padding_x(2).gap(2).child(&self.hints).child(&self.notice));
@@ -302,7 +329,17 @@ impl Ui {
             }
         });
         let ui = self.clone();
+        self.app.on_message(move |_, progress: &Progress| ui.show_progress(progress));
+        let ui = self.clone();
         self.app.on_message(move |_, project: &Project| {
+            if ui.loading.get() {
+                ui.load(project.clone());
+                ui.loading.set(false);
+                ui.startup.visible(false);
+                ui.screen.visible(true);
+                ui.set_pane(Pane::List);
+                return;
+            }
             if *ui.project.borrow() != *project {
                 ui.load(project.clone());
                 if project.problem.is_none() {
@@ -360,6 +397,20 @@ impl Ui {
     }
 
     // The project.
+
+    fn show_progress(&self, progress: &Progress) {
+        let files = |count: usize| if count == 1 { "1 file".into() } else { format!("{count} files") };
+        let (step, path) = match progress {
+            Progress::Searching { folder, found: 0 } => ("Searching for .http and .rest files".into(), folder),
+            Progress::Searching { folder, found } => {
+                (format!("Searching for .http and .rest files, {} found", files(*found)), folder)
+            }
+            Progress::Reading { file, at, files } => (format!("Loading file {at} of {files}"), file),
+            Progress::Environments { folder } => ("Searching for environment files".into(), folder),
+        };
+        self.startup_step.set_text(step);
+        self.startup_path.set_text(if path.is_empty() { "." } else { path.as_str() });
+    }
 
     /// Takes in the project as it is on disk now.
     fn load(self: &Rc<Self>, mut project: Project) {
@@ -432,6 +483,12 @@ impl Ui {
         }
         if key.matches("ctrl+c") || key.matches("ctrl+z") {
             return false;
+        }
+        if self.loading.get() {
+            if key.matches("q") {
+                self.app.quit();
+            }
+            return true;
         }
         if self.overlay.borrow().is_some() {
             return self.overlay_key(key);
@@ -1490,7 +1547,10 @@ mod tests {
         .unwrap();
         let app = TestApp::with_options(width, 36, AppOptions::default().with_theme(theme::DARK));
         let store = Store::open_in(folder.join("state")).unwrap();
-        let ui = Ui::build(app.app(), root.clone(), watch::load(&root), store);
+        let ui = Ui::build(app.app(), root.clone(), store);
+        assert!(app.render().text().contains("Searching for .http and .rest files"));
+        watch::start(root, app.app().proxy());
+        assert!(app.wait_until(Duration::from_secs(10), || !ui.loading.get()));
         app.render();
         Test { app, ui, folder }
     }
@@ -1537,6 +1597,24 @@ mod tests {
         test.expect("127.0.0.1");
         test.press("shift+tab");
         assert_eq!(test.ui.shown_tab(), Tab::Request);
+    }
+
+    #[test]
+    fn shows_what_it_loads() {
+        let test = start("startup", 130);
+        // Back to the start, as the first load is over too soon to look at.
+        test.ui.loading.set(true);
+        test.ui.startup.visible(true);
+        test.ui.screen.visible(false);
+        test.ui.show_progress(&Progress::Searching { folder: "api/v1".into(), found: 3 });
+        test.expect("3 files found");
+        test.expect("api/v1");
+        test.ui.show_progress(&Progress::Reading { file: "api/horses.http".into(), at: 2, files: 5 });
+        test.expect("Loading file 2 of 5");
+        test.expect("api/horses.http");
+        // Nothing to act on yet.
+        test.press("enter / E ?");
+        test.expect("Loading file 2 of 5");
     }
 
     #[test]
@@ -1609,7 +1687,6 @@ mod tests {
         let test = start("reload", 130);
         test.press("enter");
         test.answered();
-        watch::start(test.folder.join("project"), test.app.app().proxy());
         let file = test.folder.join("project/api/horses.http");
         let text = fs::read_to_string(&file).unwrap();
         fs::write(&file, format!("### Brand new\nGET http://x/\n\n{}", text.replace("Slow one", "Renamed"))).unwrap();

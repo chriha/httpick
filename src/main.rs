@@ -58,7 +58,7 @@ fn run() -> Result<(), String> {
         return Err(format!("{} is not a folder", root.display()));
     }
     if init {
-        let files = watch::find(&root, &|name| env::JETBRAINS.contains(&name));
+        let files = watch::find(&root, &|name| env::JETBRAINS.contains(&name), &mut |_, _| {});
         for line in env::init(&root, &files)? {
             println!("{line}");
         }
@@ -72,9 +72,8 @@ fn open(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let query = format!("{}\n(pair key: (_) @string.special.key)", tree_sitter_json::HIGHLIGHTS_QUERY);
     opentui::syntax::register("json", opentui::syntax::Grammar::new(tree_sitter_json::LANGUAGE, query))?;
     let store = env::Store::open(&root)?;
-    let project = watch::load(&root);
     let app = App::new(AppOptions::default().with_themes(theme::DARK, theme::LIGHT).with_title("httpick"))?;
-    let _ui = ui::Ui::build(&app, root.clone(), project, store);
+    let _ui = ui::Ui::build(&app, root.clone(), store);
     watch::start(root, app.proxy());
     app.run()?;
     Ok(())
