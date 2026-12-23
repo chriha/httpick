@@ -15,12 +15,12 @@ Only the latest version gets fixes.
   are in a temporary folder that only you can open.
 - Placeholders inside of a response are never filled in, so a server cannot ask for your variables.
 - Secrets are masked on screen, as `••••••••`, until you press `*`: in the URL line, the question before sending, the
-  Request and Headers tabs, and the variables dialog, except for the field you are in. httpick knows them by name: the
-  headers `Authorization` (its scheme shows), `Proxy-Authorization`, `Cookie`, and `Set-Cookie`, and headers and
-  variables with `token`, `secret`, `password`, `api-key`, or `api_key` in their name.
+  Request, Headers, and Timing tabs, and the variables dialog, except for the field you are in. httpick knows them by
+  name: the headers `Authorization` (its scheme shows), `Proxy-Authorization`, `Cookie`, and `Set-Cookie`, and headers
+  and variables with `token`, `secret`, `password`, `api-key`, or `api_key` in their name.
 - Not masked: response bodies, also when compared or run through a command, what is written out in a URL, a request
-  body, or a script, secrets with other names, and the URL in the Timing tab. Nor is anything in your editor or in the
-  output of `httpick run`.
+  body, or a script, secrets with other names, and, in the Timing tab, a secret that a redirect puts into the URL
+  encoded in another way than it was sent. Nor is anything in your editor or in the output of `httpick run`.
 - Copying always copies the real values, from masked text and as cURL. httpick says so when a copy holds credentials it
   knows by name.
 - The command you give to `|` runs in your shell. Nothing in an `.http` file can start one.

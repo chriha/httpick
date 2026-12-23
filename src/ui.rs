@@ -1305,7 +1305,7 @@ impl Ui {
                     }
                     content.push(&format!("{value}\n"), None);
                 }
-                self.show_marked(content, 1);
+                self.show_marked(content, Some(1));
             }
             (Tab::Timing, Run::Done(shown)) => self.show_timing(&shown.response),
         }
@@ -1371,15 +1371,15 @@ impl Ui {
         }
         content.marks.extend(variables);
         *self.filled.borrow_mut() = filled;
-        self.show_marked(content, request.first_line);
+        self.show_marked(content, Some(request.first_line));
     }
 
-    fn show_marked(&self, mut content: Marked, first_line: usize) {
+    fn show_marked(&self, mut content: Marked, first_line: Option<usize>) {
         let (text, secrets) = secret::mask(&content.text, content.secrets, self.hiding.get());
         for (range, _) in &mut content.marks {
             *range = secret::shown_range(&secrets, range);
         }
-        self.viewer.show_masked(text, secrets, None, content.marks, Some(first_line));
+        self.viewer.show_masked(text, secrets, None, content.marks, first_line);
     }
 
     fn show_changes(&self, changes: &str) {
@@ -1424,10 +1424,14 @@ impl Ui {
         ] {
             if !value.is_empty() {
                 content.push(&format!("{name:<18}"), muted);
+                if name == "URL" {
+                    let at = content.text.len();
+                    content.secrets.extend(response.url_secrets.iter().map(|range| at + range.start..at + range.end));
+                }
                 content.push(&format!("{value}\n"), None);
             }
         }
-        self.viewer.show(content.text, None, content.marks, None);
+        self.show_marked(content, None);
     }
 
     fn show_search(&self) {
@@ -2550,6 +2554,23 @@ mod tests {
     }
 
     #[test]
+    fn hides_secrets_in_the_timing_tab() {
+        let test = start("timing-url", 130);
+        // The space is encoded on the way, so the URL curl reports holds another text than the variable.
+        let text =
+            "### in\n@api_token = made up\n@plain = harmless\nGET {{domain}}/json?key={{api_token}}&q={{plain}}\n";
+        fs::write(test.folder.join("project/z.http"), text).unwrap();
+        assert!(test.app.wait_until(Duration::from_secs(10), || test.ui.entries.borrow().len() == 4));
+        test.press("G enter");
+        test.answered();
+        test.press("4");
+        test.expect("/json?key=••••••••&q=harmless");
+        assert!(!test.screen().contains("made%20up"), "{}", test.screen());
+        test.press("*");
+        test.expect("/json?key=made%20up&q=harmless");
+    }
+
+    #[test]
     fn hides_secrets_in_response_headers() {
         let test = start("set-cookie", 130);
         fs::write(test.folder.join("project/z.http"), "### in\nGET {{domain}}/login\n").unwrap();
@@ -2896,7 +2917,7 @@ mod tests {
         test.press("escape * enter y");
         test.answered();
         // The Timing tab has the URL that curl was sent to.
-        test.press("4");
+        test.press("4 *");
         test.expect("/new?key=made-up");
     }
 
