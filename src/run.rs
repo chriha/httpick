@@ -7,7 +7,7 @@ use crate::watch::{self, Project};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Options {
@@ -188,30 +188,40 @@ impl Runner {
     }
 }
 
-/// Lets Ctrl+C cancel what runs, so that it can remove its temporary folder, and only then ends the process.
+/// Lets Ctrl+C, a closed terminal or a `kill` cancel what runs, so that it can remove its temporary folder, and only
+/// then ends the process.
 fn interruptible<T>(work: impl FnOnce(&AtomicBool) -> T) -> T {
     // The standard library has no signals, and these two calls of the C library are no reason for a crate.
     unsafe extern "C" {
         fn signal(signal: i32, handler: usize) -> usize;
         safe fn raise(signal: i32) -> i32;
     }
-    const SIGINT: i32 = 2;
+    // SIGHUP, SIGINT and SIGTERM.
+    const SIGNALS: [i32; 3] = [1, 2, 15];
     const IGNORE: usize = 1;
     static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-    extern "C" fn interrupt(_: i32) {
+    static RECEIVED: AtomicI32 = AtomicI32::new(0);
+    extern "C" fn interrupt(signal: i32) {
+        RECEIVED.store(signal, Ordering::Relaxed);
         INTERRUPTED.store(true, Ordering::Relaxed);
     }
-    // SAFETY: storing to an atomic is all the handler does, which is safe at any moment.
-    let before = unsafe { signal(SIGINT, interrupt as *const () as usize) };
-    if before == IGNORE {
-        // SAFETY: as below. Whoever started httpick wants it to carry on, as for a background job.
-        unsafe { signal(SIGINT, before) };
-    }
+    let before = SIGNALS.map(|number| {
+        // SAFETY: storing to atomics is all the handler does, which is safe at any moment.
+        let before = unsafe { signal(number, interrupt as *const () as usize) };
+        if before == IGNORE {
+            // SAFETY: as below. Whoever started httpick wants it to carry on, as with `nohup` or a background job.
+            unsafe { signal(number, before) };
+        }
+        before
+    });
     let result = work(&INTERRUPTED);
-    // SAFETY: puts back what `signal` returned above.
-    unsafe { signal(SIGINT, before) };
-    if INTERRUPTED.load(Ordering::Relaxed) {
-        raise(SIGINT);
+    for (number, before) in SIGNALS.into_iter().zip(before) {
+        // SAFETY: puts back what `signal` returned above.
+        unsafe { signal(number, before) };
+    }
+    let received = RECEIVED.load(Ordering::Relaxed);
+    if received != 0 {
+        raise(received);
     }
     result
 }
@@ -306,24 +316,41 @@ mod tests {
         let temporary = folder.join("tmp");
         fs::create_dir_all(&temporary).unwrap();
         fs::write(folder.join("x.http"), format!("POST {}/slow\n\nbody\n", send::tests::echo_server())).unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "run::tests::interrupting_leaves_no_folder"])
-            .env("HTTPICK_INTERRUPT", &folder)
-            .env("TMPDIR", &temporary)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
         let left = || fs::read_dir(&temporary).unwrap().flatten().map(|entry| entry.path()).collect::<Vec<_>>();
-        let started = Instant::now();
-        while !left().iter().any(|path| path.join("request").exists()) {
-            assert!(started.elapsed() < Duration::from_secs(10), "no request on its way");
-            std::thread::sleep(Duration::from_millis(5));
+        // The shell's `trap` starts it with a signal ignored, as `nohup` does.
+        for (trap, signals, ends_by) in
+            [("", &["INT"][..], 2), ("", &["HUP"], 1), ("", &["TERM"], 15), ("trap '' HUP; ", &["HUP", "TERM"], 15)]
+        {
+            let mut child = Command::new("sh")
+                .args(["-c", &format!("{trap}exec \"$0\" \"$@\"")])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "run::tests::interrupting_leaves_no_folder"])
+                .env("HTTPICK_INTERRUPT", &folder)
+                .env("TMPDIR", &temporary)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let started = Instant::now();
+            while !left().iter().any(|path| path.join("request").exists()) {
+                assert!(started.elapsed() < Duration::from_secs(10), "no request on its way");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let kill = |signal: &str| {
+                let arguments = [format!("-{signal}"), child.id().to_string()];
+                assert!(Command::new("kill").args(arguments).status().unwrap().success());
+            };
+            let (last, ignored) = signals.split_last().unwrap();
+            for signal in ignored {
+                kill(signal);
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!left().is_empty(), "{signal} was ignored at start, so the request goes on");
+            }
+            kill(last);
+            // It still ends the way a signaled program does, so that a script around it stops too.
+            assert_eq!(child.wait().unwrap().signal(), Some(ends_by), "{last}");
+            assert_eq!(left(), Vec::<PathBuf>::new(), "{last}");
         }
-        assert!(Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap().success());
-        // It still ends the way an interrupted program does, so that a script around it stops too.
-        assert_eq!(child.wait().unwrap().signal(), Some(2));
-        assert_eq!(left(), Vec::<PathBuf>::new());
         fs::remove_dir_all(folder).unwrap();
     }
 }
