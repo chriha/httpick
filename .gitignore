@@ -10,3 +10,6 @@ http-client.private.env.json
 
 # Local request files to try things with
 /.http-test-files/
+
+# Harness worktrees and reports
+.user/
