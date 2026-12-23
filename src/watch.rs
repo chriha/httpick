@@ -111,12 +111,14 @@ fn read(root: &Path, files: &[PathBuf], report: &mut dyn FnMut(Progress)) -> Pro
     project
 }
 
-type Stamp = Vec<Option<(SystemTime, u64)>>;
+/// Each file with its modification time and size. The path is part of it, because renaming a file keeps both.
+type Stamp = Vec<(PathBuf, Option<(SystemTime, u64)>)>;
 
 fn stamp(root: &Path, files: &[PathBuf]) -> Stamp {
     let own = [root.join(env::FILE), root.join(".gitignore")];
     let paths = files.iter().chain(&own);
-    paths.map(|path| fs::metadata(path).ok().and_then(|data| Some((data.modified().ok()?, data.len())))).collect()
+    let state = |path: &PathBuf| fs::metadata(path).ok().and_then(|data| Some((data.modified().ok()?, data.len())));
+    paths.map(|path| (path.clone(), state(path))).collect()
 }
 
 /// Reads the project after a change that led to the stamp `now`. Saving empties a file before it fills it, so this
@@ -159,7 +161,7 @@ pub fn start(root: PathBuf, proxy: AppProxy) {
             std::thread::sleep(Duration::from_millis(250));
             let mut now = stamp(&root, &files);
             // Editors replace a file by deleting it first, so walk again before believing that it is gone.
-            let gone = now.iter().take(files.len()).any(Option::is_none);
+            let gone = now.iter().take(files.len()).any(|(_, state)| state.is_none());
             if gone || Instant::now() >= next_walk {
                 let started = Instant::now();
                 let found = request_files(&root, &mut |_| {});
@@ -226,5 +228,19 @@ mod tests {
         });
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(project.requests.len(), 1);
+    }
+
+    #[test]
+    fn notices_a_renamed_file() {
+        let root = std::env::temp_dir().join(format!("httpick-rename-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let (old, new) = (root.join("a.http"), root.join("b.http"));
+        fs::write(&old, "GET http://example.com/\n").unwrap();
+        let before = stamp(&root, std::slice::from_ref(&old));
+        // Renaming keeps the size and modification time.
+        fs::rename(&old, &new).unwrap();
+        let after = stamp(&root, &[new]);
+        fs::remove_dir_all(&root).unwrap();
+        assert!(before != after);
     }
 }
