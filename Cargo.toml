@@ -1,6 +1,6 @@
 [package]
 name = "httpick"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 description = "A terminal interface for the .http files in your repository"
