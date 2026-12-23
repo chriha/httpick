@@ -1,6 +1,7 @@
 //! Reads `.http` and `.rest` files as the JetBrains HTTP client writes them.
 
 use std::ops::Range;
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
@@ -23,8 +24,8 @@ pub struct Request {
     pub insecure: bool,
     /// Whether it takes part in keeping cookies.
     pub cookies: bool,
-    /// Seconds, from `# @timeout`.
-    pub timeout: Option<u32>,
+    /// From `# @timeout`.
+    pub timeout: Option<Duration>,
 }
 
 impl Request {
@@ -167,8 +168,21 @@ fn setting(request: &mut Request, comment: &str) {
         "@no-redirect" => request.follow_redirects = false,
         "@insecure" => request.insecure = true,
         "@no-cookie-jar" => request.cookies = false,
-        "@timeout" => request.timeout = value.trim().trim_end_matches('s').trim().parse().ok(),
+        "@timeout" => request.timeout = duration(value),
         _ => {}
+    }
+}
+
+/// `5`, `5 s`, `100 ms`, or `2 m`. Without a unit they are seconds.
+fn duration(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len()));
+    let number = u64::from(number.parse::<u32>().ok()?);
+    match unit.trim_start() {
+        "ms" => Some(Duration::from_millis(number)),
+        "" | "s" => Some(Duration::from_secs(number)),
+        "m" => Some(Duration::from_secs(number * 60)),
+        _ => None,
     }
 }
 
@@ -267,12 +281,20 @@ https://example.com/no-method
         assert_eq!((second.name.as_str(), second.url.as_str()), ("Second one", "{{host}}/b"));
         assert_eq!(second.body_lines(), ["{", "    \"id\": {{{id}}}", "", "}"]);
         assert!(second.has_script && !second.follow_redirects && !second.cookies && first.cookies);
-        assert_eq!(second.timeout, Some(5));
+        assert_eq!(second.timeout, Some(Duration::from_secs(5)));
         // Lines match the file, so the editor opens in the right place.
         assert_eq!(SAMPLE.lines().nth(second.first_line - 1), Some(second.lines[0].as_str()));
 
         assert_eq!((third.method.as_str(), third.title()), ("GET", "/no-method"));
         assert!(third.has_script);
+    }
+
+    #[test]
+    fn reads_timeouts() {
+        let millis = |value: &str| duration(value).map(|timeout| timeout.as_millis());
+        assert_eq!(["5", " 5s ", "5 s"].map(millis), [Some(5_000); 3]);
+        assert_eq!(["100ms", "100 ms", "2m", "2 m"].map(millis), [Some(100), Some(100), Some(120_000), Some(120_000)]);
+        assert_eq!(["", "ms", "2 h", "1.5", "5ss"].map(millis), [None; 5]);
     }
 
     #[test]
