@@ -26,6 +26,8 @@ pub struct Request {
     pub cookies: bool,
     /// From `# @timeout`.
     pub timeout: Option<Duration>,
+    /// What to tell the user about a `# @timeout` that sets no limit because it cannot be read.
+    pub timeout_problem: Option<String>,
 }
 
 impl Request {
@@ -98,6 +100,7 @@ fn parse_request(file: &str, name: &str, lines: &[&str], first_line: usize, resu
         insecure: false,
         cookies: true,
         timeout: None,
+        timeout_problem: None,
     };
     let mut at = 0;
     // Everything before the request line: comments, settings, variables, and a script to run first.
@@ -168,7 +171,11 @@ fn setting(request: &mut Request, comment: &str) {
         "@no-redirect" => request.follow_redirects = false,
         "@insecure" => request.insecure = true,
         "@no-cookie-jar" => request.cookies = false,
-        "@timeout" => request.timeout = duration(value),
+        "@timeout" => {
+            request.timeout = duration(value);
+            let problem = || format!("@timeout {:?} ignored, no time limit", value.trim());
+            request.timeout_problem = request.timeout.is_none().then(problem);
+        }
         _ => {}
     }
 }
@@ -295,6 +302,17 @@ https://example.com/no-method
         assert_eq!(["5", " 5s ", "5 s"].map(millis), [Some(5_000); 3]);
         assert_eq!(["100ms", "100 ms", "2m", "2 m"].map(millis), [Some(100), Some(100), Some(120_000), Some(120_000)]);
         assert_eq!(["", "ms", "2 h", "1.5", "5ss"].map(millis), [None; 5]);
+    }
+
+    #[test]
+    fn reports_timeouts_it_cannot_read() {
+        let problem = |settings: &str| {
+            parse("x.http", &format!("{settings}\nGET http://example.com/")).requests[0].timeout_problem.clone()
+        };
+        assert_eq!(problem("# @timeout 1.5"), Some("@timeout \"1.5\" ignored, no time limit".into()));
+        assert_eq!(problem("# @timeout"), Some("@timeout \"\" ignored, no time limit".into()));
+        // The last one counts.
+        assert_eq!([problem("# @timeout 2 h\n# @timeout 5"), problem("# @name a")], [None, None]);
     }
 
     #[test]

@@ -1111,15 +1111,20 @@ impl Ui {
     fn show_status(&self) {
         let theme = self.theme;
         let mut phases = None;
+        let problem = self.entry().and_then(|entry| entry.request.timeout_problem.clone());
+        let problem = problem.map_or(String::new(), |problem| format!("   {problem}")).fg(theme.warning);
         match self.run() {
             Run::Unsent => self.status.set_text(match self.entry() {
-                Some(_) => vec!["Not sent yet. Press ".fg(theme.muted), "enter".bold(), " to send.".fg(theme.muted)],
+                Some(_) => {
+                    vec!["Not sent yet. Press ".fg(theme.muted), "enter".bold(), " to send.".fg(theme.muted), problem]
+                }
                 None => vec![],
             }),
             Run::Sending { since, .. } => self.status.set_text([
                 format!("{} Sending", SPINNER[self.frame.get()]).fg(theme.accent).bold(),
                 format!("   {:.1} s", since.elapsed().as_secs_f32()).into(),
                 "   esc cancels".fg(theme.muted),
+                problem,
             ]),
             Run::Done(shown) => {
                 let response = &shown.response;
@@ -1142,11 +1147,12 @@ impl Ui {
                     format!("   {}", size(response.body.len() as u64)).into(),
                     which.fg(theme.accent),
                     instead.fg(theme.accent),
+                    problem,
                     format!("   {}", response.header("content-type").unwrap_or_default()).fg(theme.muted),
                     if skipped { "   script not run" } else { "" }.fg(theme.warning),
                 ])
             }
-            Run::Failed(_) => self.status.set_text("Not delivered".fg(theme.error).bold()),
+            Run::Failed(_) => self.status.set_text(["Not delivered".fg(theme.error).bold(), problem]),
         };
         self.strip.update(|strip| strip.phases = phases);
     }
@@ -2335,6 +2341,21 @@ mod tests {
         fs::remove_file(root.join(crate::env::FILE)).unwrap();
         assert!(test.app.wait_until(Duration::from_secs(10), || !test.ui.asks_first("default")));
         assert!(test.ui.project.borrow().problem.is_some());
+    }
+
+    #[test]
+    fn reports_a_timeout_it_cannot_read() {
+        let test = start("timeout", 130);
+        let file = test.folder.join("project/z.http");
+        fs::write(&file, "### Patient\n# @timeout 2 h\nGET {{domain}}/json\n").unwrap();
+        assert!(test.app.wait_until(Duration::from_secs(10), || test.ui.entries.borrow().len() == 4));
+        test.press("G");
+        let warning = "@timeout \"2 h\" ignored, no time limit";
+        test.expect(warning);
+        test.press("enter");
+        test.answered();
+        test.expect("200 OK");
+        test.expect(warning);
     }
 
     #[test]

@@ -180,6 +180,10 @@ impl Runner {
         let path = self.root.join(&request.file);
         let find = |name: &str| self.find(&request, name).map(|found| found.value).or_else(|| send::dynamic(name));
         let prepared = send::prepare(&request, path.parent().unwrap_or(&self.root), &find)?;
+        // Before sending: without a time limit it may never come back.
+        if let Some(problem) = &request.timeout_problem {
+            eprintln!("httpick: {title}: {problem}");
+        }
         let response = interruptible(|cancel| send::send(&prepared, &self.jar, cancel))
             .map_err(|message| format!("{title}: {message}"))?;
         eprintln!("{title}: {} {}, {:.0} ms", response.status, response.reason, response.total());
