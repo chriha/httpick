@@ -93,7 +93,7 @@ pub struct Prepared {
     follow_redirects: bool,
     insecure: bool,
     cookies: bool,
-    timeout: Option<u32>,
+    timeout: Option<Duration>,
 }
 
 /// The cookies of one environment, as curl writes them to a file. Only in memory: they are as good as passwords.
@@ -378,8 +378,8 @@ impl Prepared {
         if self.insecure {
             config += "insecure\n";
         }
-        if let Some(seconds) = self.timeout {
-            config += &format!("max-time = {seconds}\n");
+        if let Some(timeout) = self.timeout {
+            config += &format!("max-time = {}\n", timeout.as_secs_f64());
         }
         config
     }
@@ -776,6 +776,7 @@ pub mod tests {
         assert!(sent("GET file:///etc/passwd", "").is_err());
         let host = echo_server();
         assert!(sent("# @timeout 1\nGET {{host}}/slow", &host).unwrap_err().contains("timed out"));
+        assert!(sent("# @timeout 100 ms\nGET {{host}}/slow", &host).unwrap_err().contains("timed out"));
     }
 
     #[test]
