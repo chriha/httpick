@@ -217,18 +217,25 @@ impl Viewer {
         }
     }
 
-    /// The dots that the mouse selected, if any, and what is behind them with the text around it.
+    /// What is selected if a secret is in it: as it shows, and with the secret instead of its dots.
     pub fn selected_secret(&self) -> Option<(String, String)> {
         let range = self.selected_by_mouse()?;
         let text = self.text.borrow();
-        let (real, _) = secret::reveal(&text, &self.secrets.borrow(), range.clone());
-        (real != text[range.clone()]).then(|| (text[range].to_owned(), real))
+        let (real, has_secrets) = secret::reveal(&text, &self.secrets.borrow(), range.clone());
+        has_secrets.then(|| (text[range].to_owned(), real))
     }
 
+    /// Where the selection is, if there are secrets to look for in it.
     fn selected_by_mouse(&self) -> Option<Range<usize>> {
-        let (start, end) = self.area.view().selection().ok().flatten().filter(|(start, end)| start != end)?;
+        if self.secrets.borrow().is_empty() {
+            return None;
+        }
+        let (start, end) = self.area.view().selection().ok().flatten()?;
         let byte = |cell| self.area.buffer().cell_offset_to_byte_index(cell).ok();
-        Some(byte(start)?..byte(end)?)
+        let range = byte(start)?..byte(end)?;
+        // The editor counts `\r\n` as one byte, so in a text with some it can be another place.
+        let is_there = self.text.borrow().get(range.clone()).is_some_and(|text| text == self.area.selected_text());
+        is_there.then_some(range).filter(|range| !range.is_empty())
     }
 
     fn select(&self) {
@@ -295,9 +302,12 @@ impl Viewer {
             KeyCode::Char('y') => {
                 let text = self.text.borrow();
                 // What the mouse selected counts too.
-                let range = self.selection().or_else(|| self.selected_by_mouse());
-                let range = range.unwrap_or_else(|| line_start(&text, at)..line_end(&text, at));
-                let (copied, has_secrets) = secret::reveal(&text, &self.secrets.borrow(), range);
+                let reveal = |range| secret::reveal(&text, &self.secrets.borrow(), range);
+                let (copied, has_secrets) = match self.selection().or_else(|| self.selected_by_mouse()) {
+                    Some(range) => reveal(range),
+                    None if !self.area.selected_text().is_empty() => (self.area.selected_text(), false),
+                    None => reveal(line_start(&text, at)..line_end(&text, at)),
+                };
                 drop(text);
                 self.visual.set(Visual::Off);
                 self.go(at);

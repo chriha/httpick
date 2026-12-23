@@ -537,9 +537,8 @@ impl Ui {
         self.app.on_paste(move |_, text| ui.paste(text));
         let ui = self.clone();
         self.app.on_selection(move |cx, text| {
-            // It gets copied on its own, but nobody wants the dots.
-            let real = ui.reveal_selected(text);
-            if real != text {
+            // It gets copied on its own, but with the dots, and without a word about secrets.
+            if let Some(real) = ui.reveal_selected(text) {
                 cx.prevent_default();
                 ui.copy(&real, "Copied", true);
             }
@@ -1793,22 +1792,28 @@ impl Ui {
         true
     }
 
-    /// What the mouse selected, with the secrets instead of their dots.
-    fn reveal_selected(&self, selected: &str) -> String {
-        let mut real = selected.to_owned();
-        if let Some((dots, secret)) = self.viewer.selected_secret() {
-            real = real.replacen(&dots, &secret, 1);
-        }
+    /// What the mouse selected, with the secrets instead of their dots. `None` if there are no secrets in it.
+    fn reveal_selected(&self, selected: &str) -> Option<String> {
+        let mut real = None;
         let part = self.url.selected_text();
-        if part.contains(secret::DOTS.chars().next().unwrap_or_default()) {
+        if !part.is_empty() {
             let (shown, secrets) = (self.url.text(), self.url_secrets.borrow());
             // The URL does not tell where the selection is. If it could be several places, all of it is copied.
             let places = shown.char_indices().filter(|(at, _)| shown[*at..].starts_with(&part));
             let mut found: Vec<_> =
-                places.map(|(at, _)| secret::reveal(&shown, &secrets, at..at + part.len()).0).collect();
-            found.dedup();
-            let all = secret::reveal(&shown, &secrets, 0..shown.len()).0;
-            real = real.replacen(&part, if let [one] = &found[..] { one } else { &all }, 1);
+                places.map(|(at, _)| secret::reveal(&shown, &secrets, at..at + part.len())).collect();
+            if found.iter().any(|(_, has_secrets)| *has_secrets) {
+                found.dedup_by(|a, b| a.0 == b.0);
+                let (all, _) = secret::reveal(&shown, &secrets, 0..shown.len());
+                real = Some(selected.replacen(&part, if let [(one, _)] = &found[..] { one } else { &all }, 1));
+            }
+        }
+        // The last, as the viewer may also have an older selection of its own, which is not in the text.
+        if let Some((shown, secret)) = self.viewer.selected_secret() {
+            let text = real.as_deref().unwrap_or(selected);
+            if text.contains(&shown) {
+                real = Some(text.replacen(&shown, &secret, 1));
+            }
         }
         real
     }
@@ -2590,11 +2595,18 @@ mod tests {
             let (row, text) = screen.lines().enumerate().find(|(_, text)| text.contains(line)).unwrap();
             let at = text[..text.find("••").unwrap()].chars().count() as u16;
             test.app.drag((at - 1, row as u16), (at + 3, row as u16));
+            (at, row as u16)
         };
         for line in ["  http://", "POST http://"] {
             test.ui.copied.take();
-            drag(line);
+            let (at, row) = drag(line);
             assert!(copied().contains("made-up") && !copied().contains('•'), "{line}: {}", copied());
+            // It says so as well when they show.
+            test.press("* tab shift+tab");
+            test.ui.toast("Something else");
+            test.app.drag((at, row), (at + 3, row));
+            test.expect("Copied, with credentials");
+            test.press("*");
         }
 
         test.press("c");
@@ -2616,6 +2628,40 @@ mod tests {
         test.press("c");
         test.expect("Copied as cURL");
         assert!(!test.screen().contains("with credentials"));
+    }
+
+    #[test]
+    fn copies_the_secret_the_mouse_selected_not_an_older_selection() {
+        let test = start_with_secrets("older-selection");
+        // All of the dots in `# X-Api-Key: ••••••••`.
+        test.press("3 j j j w w w w w w w v l l l l l l l y");
+        assert_eq!(*test.ui.copied.borrow(), "old-one");
+        test.press("v l l l l l l l");
+        let screen = test.screen();
+        let (row, line) = screen.lines().enumerate().find(|(_, line)| line.contains("  http://")).unwrap();
+        let at = line[..line.find('•').unwrap()].chars().count() as u16;
+        test.app.drag((at, row as u16), (at + 7, row as u16));
+        assert_eq!(*test.ui.copied.borrow(), "made-up");
+    }
+
+    #[test]
+    fn copies_what_the_mouse_selects_after_windows_line_ends() {
+        let test = start("windows", 130);
+        let body = "a\r\nb\r\nüüü";
+        let answer = Answer {
+            response: Response { status: 200, body: body.into(), ..Response::default() },
+            text: Some(body.into()),
+            environment: "local".into(),
+            at: Instant::now(),
+        };
+        test.ui.set_run(&test.ui.entry().unwrap(), Run::Done(Arc::new(answer)));
+        test.press("1");
+        let screen = test.screen();
+        let (row, line) = screen.lines().enumerate().find(|(_, line)| line.contains("üüü")).unwrap();
+        let at = line[..line.find('ü').unwrap()].chars().count() as u16;
+        test.app.drag((at, row as u16), (at + 3, row as u16));
+        test.press("y");
+        assert_eq!(*test.ui.copied.borrow(), "üüü");
     }
 
     #[test]
