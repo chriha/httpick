@@ -47,7 +47,7 @@ impl Response {
         self.header("content-type").is_some_and(|kind| kind.contains("json"))
     }
 
-    /// The body as text, with JSON laid out in lines. `None` if it is not text.
+    /// The body as text, a JSON document laid out in lines. `None` if it is not text.
     pub fn text(&self) -> Option<String> {
         let latin = self.header("content-type").is_some_and(|kind| kind.to_lowercase().contains("iso-8859-1"));
         let text = match std::str::from_utf8(&self.body) {
@@ -55,7 +55,7 @@ impl Response {
             Err(_) if latin => self.body.iter().map(|&byte| byte as char).collect(),
             _ => return None,
         };
-        Some(if self.is_json() { pretty(&text) } else { text })
+        Some(if self.is_json() && json::is_document(&text) { pretty(&text) } else { text })
     }
 
     /// What to call a file with the body in it.
@@ -816,6 +816,19 @@ pub mod tests {
         };
         // What a server sends is never filled in itself.
         assert_eq!(fill("{{a.response.body.$.token}}", &find).text, "{{secret}}");
+    }
+
+    #[test]
+    fn leaves_what_is_not_one_json_value() {
+        let shown = |body: &str| {
+            let headers = vec![("content-type".into(), "application/json".into())];
+            Response { headers, body: body.into(), ..Response::default() }.text().unwrap()
+        };
+        // NDJSON, and an error message that claims to be JSON.
+        for body in ["{\"a\":1}\n{\"a\":2}\n", "Internal server error"] {
+            assert_eq!(shown(body), body);
+        }
+        assert_eq!(shown(" {\"a\":1}\n"), "{\n  \"a\": 1\n}");
     }
 
     #[test]
