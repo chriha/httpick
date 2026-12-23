@@ -199,6 +199,8 @@ fn words(command: &str) -> Result<Vec<String>, String> {
                 chars.next();
                 escaped(&mut chars, word.get_or_insert_default())?;
             }
+            // The `&` of `&>` belongs to the redirect.
+            '&' if chars.peek() == Some(&'>') => {}
             // Only the first command counts. Inside a word, `&` is kept for URLs pasted without quotes.
             '&' if word.is_none() || target => break,
             '|' | ';' | '\n' => break,
@@ -292,6 +294,7 @@ mod tests {
             ("curl http://x/ 2>&1 -H 'A: b' >>\"the log\" | head -H 'C: d'", "GET http://x/\nA: b\n"),
             ("curl <in http://x/ > out -H 'A: b'; curl http://y/", "GET http://x/\nA: b\n"),
             ("curl http://x/ -H >out 'A: b' >|log 2>&1& curl http://y/", "GET http://x/\nA: b\n"),
+            ("curl &>/dev/null http://x/ &>>log -H 'A: b'", "GET http://x/\nA: b\n"),
             ("curl http://x/ >out\ncurl http://y/", "GET http://x/\n"),
             // Quoted, or part of a longer word, digits are not the number of a stream.
             ("curl http://x/ -d '2'>out", "POST http://x/\nContent-Type: application/x-www-form-urlencoded\n\n2\n"),
