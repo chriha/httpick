@@ -51,7 +51,7 @@ types above, e.g. `fix: keep cookies after a redirect`. This applies to every ne
 
 ## Review triggers
 - Changes to how requests are sent or secrets are stored and shown (`src/send.rs`, `src/env.rs`).
-- Changes to what runs shell commands (`src/pipe.rs`).
+- Changes to anything that runs a shell command (every `Command::new("sh")`, e.g. `src/pipe.rs` and `open_editor` in `src/ui.rs`).
 - Changes to `.github/workflows/`, `scripts/` or `Makefile`.
 
 ## Never
