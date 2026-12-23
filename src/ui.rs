@@ -271,8 +271,8 @@ pub struct Ui {
     added: RefCell<Option<String>>,
     /// Requests sent for others: each id with the one that waits for its response.
     waiting: RefCell<Vec<(u64, u64)>>,
-    /// The threads that send, to end them when quitting. The list alone forgets canceled and removed requests.
-    senders: RefCell<Vec<(Arc<AtomicBool>, JoinHandle<()>)>>,
+    /// The threads that send or run a command, to end them when quitting. What shows them forgets canceled ones.
+    threads: RefCell<Vec<(Arc<AtomicBool>, JoinHandle<()>)>>,
     spinner: RefCell<Option<AnimationTick>>,
     frame: Cell<usize>,
     /// The project is not there yet, and the startup screen shows.
@@ -313,15 +313,16 @@ pub struct Ui {
 }
 
 impl Drop for Ui {
-    /// Ends what is still being sent, and waits for it: only the sending thread removes its temporary folder.
+    /// Ends what is still being sent or run, and waits for it: only its thread removes the temporary folder of a request
+    /// and ends the processes of a command.
     fn drop(&mut self) {
-        let senders = self.senders.take();
-        for (cancel, _) in &senders {
+        let threads = self.threads.take();
+        for (cancel, _) in &threads {
             cancel.store(true, Ordering::Relaxed);
         }
-        for (_, sender) in senders {
+        for (_, thread) in threads {
             // One that panicked has cleaned up as well.
-            let _ = sender.join();
+            let _ = thread.join();
         }
     }
 }
@@ -365,7 +366,7 @@ impl Ui {
             jars: RefCell::default(),
             added: RefCell::default(),
             waiting: RefCell::default(),
-            senders: RefCell::default(),
+            threads: RefCell::default(),
             spinner: RefCell::default(),
             frame: Cell::new(0),
             loading: Cell::new(true),
@@ -679,10 +680,12 @@ impl Ui {
             let cancel = Arc::new(AtomicBool::new(false));
             *self.piped.borrow_mut() = Some(Piped { command: command.clone(), cancel: cancel.clone(), result: None });
             let (proxy, folder) = (self.app.proxy(), self.root.clone());
-            std::thread::spawn(move || {
+            let canceled = cancel.clone();
+            let thread = std::thread::spawn(move || {
                 let result = pipe::run(&command, &folder, &shown.response.body, &cancel);
                 let _ = proxy.send(PipeEnded { cancel, result });
             });
+            self.keep(canceled, thread);
         }
         self.show_status();
         self.show_content();
@@ -1491,14 +1494,17 @@ impl Ui {
             // The app may be gone by now, and nobody waits for the answer then.
             let _ = proxy.send(Finished { id, cancel, result });
         });
-        let mut senders = self.senders.borrow_mut();
-        senders.retain(|(_, sender)| !sender.is_finished());
-        senders.push((canceled, sender));
-        drop(senders);
+        self.keep(canceled, sender);
         let busy = self.editing.get() || self.overlay.borrow().is_some();
         if self.app.size().0 < NARROW && !busy {
             self.set_pane(Pane::Content);
         }
+    }
+
+    fn keep(&self, cancel: Arc<AtomicBool>, thread: JoinHandle<()>) {
+        let mut threads = self.threads.borrow_mut();
+        threads.retain(|(_, thread)| !thread.is_finished());
+        threads.push((cancel, thread));
     }
 
     fn forget_cookies(self: &Rc<Self>) {
@@ -2595,6 +2601,34 @@ mod tests {
         assert!(test.ui.piped.borrow().is_none());
         test.answered();
         test.expect("\"name\": \"Star\"");
+    }
+
+    #[test]
+    fn quitting_ends_a_piped_command() {
+        let test = start("quit-pipe", 130);
+        test.press("enter");
+        test.answered();
+        test.press("|");
+        test.app.type_text("sleep 30 & echo $! > child; wait");
+        test.press("enter");
+        let file = test.folder.join("project/child");
+        let child = || fs::read_to_string(&file).ok().filter(|pid| pid.ends_with('\n'));
+        assert!(test.app.wait_until(Duration::from_secs(10), || child().is_some()));
+        let pid = child().unwrap().trim().parse::<u32>().unwrap().to_string();
+        let alive = || {
+            let mut kill = Command::new("kill");
+            kill.args(["-0", &pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
+        };
+        assert!(alive());
+        test.press("q");
+        assert!(test.app.is_quitting());
+        drop(test);
+        // It is no child of ours, so it is gone a moment after it is killed.
+        let since = Instant::now();
+        while alive() && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!alive());
     }
 
     #[test]

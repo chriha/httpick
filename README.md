@@ -72,7 +72,8 @@ value is missing or the environment wants a confirmation, and it stops if the me
 Cookies go along with later requests, separately for each environment. Not with a request that has a `Cookie` header or
 a `# @no-cookie-jar` comment, and not with "Copy as cURL".
 
-Responses and cookies are only kept in memory, and gone when you quit.
+Responses and cookies are only kept in memory, and gone when you quit. Quitting also ends a command that is
+still running on a response.
 
 ## Variables
 
