@@ -57,6 +57,7 @@ Press `?` for all keys. The important ones:
 | `\|` | Run the response through a command, such as `jq .items` |
 | `o`, `S` | Open the response in the editor, or save it to a file |
 | `c` | Copy as cURL |
+| `*` | Show or hide secrets |
 | `/` | Filter the list, or search the text |
 | `esc` | Cancel, clear, or go back to the list |
 
@@ -65,6 +66,11 @@ copy with `y`. `Y` copies everything.
 
 To add a request, paste a `curl` command, such as "Copy as cURL" in the browser's developer tools. httpick asks, then
 appends it to the file of the selected request.
+
+Secrets show as `••••••••` until you press `*`, so that you can share your screen. These are the values of the headers
+`Authorization`, `Proxy-Authorization`, `Cookie`, and `Set-Cookie`, and of all headers and variables with `token`,
+`secret`, `password`, `api-key`, or `api_key` in their name. They are sent and copied as they are. Response bodies are
+not masked; [SECURITY.md](SECURITY.md) lists what else is not.
 
 With `a`, httpick sends the request again as soon as you save a change to it or to its variables. It does not where a
 value is missing or the environment wants a confirmation, and it stops if the method or the environment changes.
