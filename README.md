@@ -123,7 +123,9 @@ production:
   domain: https://example.com
 ```
 
-An environment with `confirm: true` shows in red.
+An environment with `confirm: true` shows in red. While the file cannot be read, the last values that could be read
+stay in use. If there are none, because it was broken when httpick started, anything but GET, HEAD, and OPTIONS is
+confirmed first, as the file may hold a `confirm: true`.
 
 `httpick init` creates it, has Git ignore it, and writes an `httpick.env.yaml.example` with the names but no values.
 Commit the example. If the project has `http-client.env.json` files, as JetBrains IDEs use, their values are taken over.
