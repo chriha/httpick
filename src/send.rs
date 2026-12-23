@@ -268,14 +268,15 @@ pub fn prepare(request: &Request, folder: &Path, find: &dyn Fn(&str) -> Option<S
 fn basic(value: &str) -> String {
     let Some(rest) = value.strip_prefix("Basic ").map(str::trim) else { return value.into() };
     let credentials = match rest.split_once(char::is_whitespace) {
-        Some((user, password)) => format!("{user}:{}", password.trim_start()),
-        None if rest.contains(':') => rest.into(),
-        None => return value.into(),
+        // A colon before the first space makes it `user:password`, spaces and all.
+        Some((user, password)) if !user.contains(':') => format!("{user}:{}", password.trim_start()),
+        _ if rest.contains(':') => rest.into(),
+        _ => return value.into(),
     };
     format!("Basic {}", base64(credentials.as_bytes()))
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub fn base64(bytes: &[u8]) -> String {
     const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut text = String::new();
     for chunk in bytes.chunks(3) {
@@ -686,6 +687,19 @@ pub mod tests {
         };
         let prepared = prepare(&parse("x.http", text).requests[0], Path::new("/"), &find)?;
         send(&prepared, &Jar::default(), &AtomicBool::new(false))
+    }
+
+    #[test]
+    fn encodes_basic_credentials() {
+        for (value, sent) in [
+            ("Basic me:correct horse", "Basic bWU6Y29ycmVjdCBob3JzZQ=="),
+            ("Basic name:", "Basic bmFtZTo="),
+            ("Basic me correct horse", "Basic bWU6Y29ycmVjdCBob3JzZQ=="),
+            ("Basic me pa:ss", "Basic bWU6cGE6c3M="),
+            ("Basic bWU6cHc=", "Basic bWU6cHc="),
+        ] {
+            assert_eq!(basic(value), sent, "{value}");
+        }
     }
 
     #[test]
