@@ -1,6 +1,7 @@
 //! Turns a `curl` command, such as browsers copy it, into a request for an `.http` file.
 
 use crate::http::{self, Request};
+use crate::send;
 
 /// The text of the request, as it goes into a file. Says so if the command does something a file cannot hold.
 pub fn import(command: &str) -> Result<String, String> {
@@ -53,7 +54,17 @@ pub fn import(command: &str) -> Result<String, String> {
                 json = true;
                 data.push(value()?);
             }
-            "-u" | "--user" => headers.push(("Authorization".into(), format!("Basic {}", value()?))),
+            "-u" | "--user" => {
+                let mut user = value()?;
+                if !user.contains(':') {
+                    user.push(':');
+                }
+                // Sending reads `a b:c` as JetBrains' `user password`. Variables have to stay readable.
+                if user.split(':').next().is_some_and(|name| name.contains(' ')) && !user.contains("{{") {
+                    user = send::base64(user.as_bytes());
+                }
+                headers.push(("Authorization".into(), format!("Basic {user}")));
+            }
             "-A" | "--user-agent" => headers.push(("User-Agent".into(), value()?)),
             "-e" | "--referer" => headers.push(("Referer".into(), value()?)),
             "-b" | "--cookie" => {
@@ -258,6 +269,10 @@ mod tests {
             ("curl -sSLXPUT \"http://x/\\\"a\" -k -m 2.5", "# @insecure\n# @timeout 3\nPUT http://x/\"a\n"),
             ("curl -I http://x/ | head", "HEAD http://x/\n"),
             ("curl -u me:pw http://x/ -o out.txt", "GET http://x/\nAuthorization: Basic me:pw\n"),
+            ("curl -u name http://x/", "GET http://x/\nAuthorization: Basic name:\n"),
+            // A space in the name would read as JetBrains' `user password`, so this one is encoded here.
+            ("curl -u 'a b:c' http://x/", "GET http://x/\nAuthorization: Basic YSBiOmM=\n"),
+            ("curl -u '{{ user }}:pw' http://x/", "GET http://x/\nAuthorization: Basic {{ user }}:pw\n"),
             ("curl http://x/ -H 'X-None:' -H 'X-Empty;'", "GET http://x/\nX-Empty: \n"),
             ("curl http://x/?a=1&b=2", "GET http://x/?a=1&b=2\n"),
             ("curl -G http://x/ -d a=1 --data-urlencode 'b=c d'", "GET http://x/?a=1&b=c%20d\n"),

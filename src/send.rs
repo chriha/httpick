@@ -47,7 +47,7 @@ impl Response {
         self.header("content-type").is_some_and(|kind| kind.contains("json"))
     }
 
-    /// The body as text, with JSON laid out in lines. `None` if it is not text.
+    /// The body as text, a JSON document laid out in lines. `None` if it is not text.
     pub fn text(&self) -> Option<String> {
         let latin = self.header("content-type").is_some_and(|kind| kind.to_lowercase().contains("iso-8859-1"));
         let text = match std::str::from_utf8(&self.body) {
@@ -55,7 +55,7 @@ impl Response {
             Err(_) if latin => self.body.iter().map(|&byte| byte as char).collect(),
             _ => return None,
         };
-        Some(if self.is_json() { pretty(&text) } else { text })
+        Some(if self.is_json() && json::is_document(&text) { pretty(&text) } else { text })
     }
 
     /// What to call a file with the body in it.
@@ -268,14 +268,15 @@ pub fn prepare(request: &Request, folder: &Path, find: &dyn Fn(&str) -> Option<S
 fn basic(value: &str) -> String {
     let Some(rest) = value.strip_prefix("Basic ").map(str::trim) else { return value.into() };
     let credentials = match rest.split_once(char::is_whitespace) {
-        Some((user, password)) => format!("{user}:{}", password.trim_start()),
-        None if rest.contains(':') => rest.into(),
-        None => return value.into(),
+        // A colon before the first space makes it `user:password`, spaces and all.
+        Some((user, password)) if !user.contains(':') => format!("{user}:{}", password.trim_start()),
+        _ if rest.contains(':') => rest.into(),
+        _ => return value.into(),
     };
     format!("Basic {}", base64(credentials.as_bytes()))
 }
 
-fn base64(bytes: &[u8]) -> String {
+pub fn base64(bytes: &[u8]) -> String {
     const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut text = String::new();
     for chunk in bytes.chunks(3) {
@@ -689,6 +690,19 @@ pub mod tests {
     }
 
     #[test]
+    fn encodes_basic_credentials() {
+        for (value, sent) in [
+            ("Basic me:correct horse", "Basic bWU6Y29ycmVjdCBob3JzZQ=="),
+            ("Basic name:", "Basic bmFtZTo="),
+            ("Basic me correct horse", "Basic bWU6Y29ycmVjdCBob3JzZQ=="),
+            ("Basic me pa:ss", "Basic bWU6cGE6c3M="),
+            ("Basic bWU6cHc=", "Basic bWU6cHc="),
+        ] {
+            assert_eq!(basic(value), sent, "{value}");
+        }
+    }
+
+    #[test]
     fn sends_what_the_file_says() {
         let host = echo_server();
         let get = |text: &str| sent(text, &host).unwrap();
@@ -802,6 +816,19 @@ pub mod tests {
         };
         // What a server sends is never filled in itself.
         assert_eq!(fill("{{a.response.body.$.token}}", &find).text, "{{secret}}");
+    }
+
+    #[test]
+    fn leaves_what_is_not_one_json_value() {
+        let shown = |body: &str| {
+            let headers = vec![("content-type".into(), "application/json".into())];
+            Response { headers, body: body.into(), ..Response::default() }.text().unwrap()
+        };
+        // NDJSON, and an error message that claims to be JSON.
+        for body in ["{\"a\":1}\n{\"a\":2}\n", "Internal server error"] {
+            assert_eq!(shown(body), body);
+        }
+        assert_eq!(shown(" {\"a\":1}\n"), "{\n  \"a\": 1\n}");
     }
 
     #[test]

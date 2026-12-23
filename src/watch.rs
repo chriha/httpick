@@ -91,8 +91,16 @@ fn read(root: &Path, files: &[PathBuf], report: &mut dyn FnMut(Progress)) -> Pro
         project.variables.insert(name, file.variables);
     }
     match fs::read_to_string(root.join(env::FILE)) {
-        Ok(text) => {
-            match Environments::parse(&text) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let found = find(root, &|name| env::JETBRAINS.contains(&name), &mut |folder, _| {
+                report(Progress::Environments { folder: relative(root, folder) });
+            });
+            if !found.is_empty() {
+                project.problem = Some("To use the values in http-client.env.json, run: httpick init".into());
+            }
+        }
+        read => {
+            match read.map_err(|error| error.to_string()).and_then(|text| Environments::parse(&text)) {
                 Ok(environments) => project.environments = environments,
                 Err(error) => {
                     project.problem = Some(format!("{}: {error}", env::FILE));
@@ -103,28 +111,18 @@ fn read(root: &Path, files: &[PathBuf], report: &mut dyn FnMut(Progress)) -> Pro
                 project.problem = Some(format!("Git does not ignore {}. Run: httpick init", env::FILE));
             }
         }
-        Err(error) if error.kind() != ErrorKind::NotFound => {
-            project.problem = Some(format!("{}: {error}", env::FILE));
-            project.unreadable = true;
-        }
-        Err(_) => {
-            let found = find(root, &|name| env::JETBRAINS.contains(&name), &mut |folder, _| {
-                report(Progress::Environments { folder: relative(root, folder) });
-            });
-            if !found.is_empty() {
-                project.problem = Some("To use the values in http-client.env.json, run: httpick init".into());
-            }
-        }
     }
     project
 }
 
-type Stamp = Vec<Option<(SystemTime, u64)>>;
+/// Each file with its modification time and size. The path is part of it, because renaming a file keeps both.
+type Stamp = Vec<(PathBuf, Option<(SystemTime, u64)>)>;
 
 fn stamp(root: &Path, files: &[PathBuf]) -> Stamp {
     let own = [root.join(env::FILE), root.join(".gitignore")];
     let paths = files.iter().chain(&own);
-    paths.map(|path| fs::metadata(path).ok().and_then(|data| Some((data.modified().ok()?, data.len())))).collect()
+    let state = |path: &PathBuf| fs::metadata(path).ok().and_then(|data| Some((data.modified().ok()?, data.len())));
+    paths.map(|path| (path.clone(), state(path))).collect()
 }
 
 /// Reads the project after a change that led to the stamp `now`. Saving empties a file before it fills it, so this
@@ -167,7 +165,7 @@ pub fn start(root: PathBuf, proxy: AppProxy) {
             std::thread::sleep(Duration::from_millis(250));
             let mut now = stamp(&root, &files);
             // Editors replace a file by deleting it first, so walk again before believing that it is gone.
-            let gone = now.iter().take(files.len()).any(Option::is_none);
+            let gone = now.iter().take(files.len()).any(|(_, state)| state.is_none());
             if gone || Instant::now() >= next_walk {
                 let started = Instant::now();
                 let found = request_files(&root, &mut |_| {});
@@ -218,15 +216,15 @@ mod tests {
     }
 
     #[test]
-    fn says_nothing_about_environments_it_cannot_read() {
-        let root = std::env::temp_dir().join(format!("httpick-unreadable-{}", std::process::id()));
+    fn reports_an_environment_file_that_cannot_be_read() {
+        let root = std::env::temp_dir().join(format!("httpick-encoding-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
-        // Not UTF-8.
-        fs::write(root.join(env::FILE), [0xff]).unwrap();
+        // Latin-1, not UTF-8.
+        fs::write(root.join(env::FILE), b"# \xfcber\nprod:\n  confirm: true\n").unwrap();
         let project = read(&root, &[], &mut |_| {});
         fs::remove_dir_all(&root).unwrap();
         assert!(project.unreadable);
-        assert!(project.problem.is_some_and(|problem| problem.starts_with(env::FILE)));
+        assert!(project.problem.is_some_and(|problem| problem.starts_with("httpick.env.yaml: ")));
     }
 
     #[test]
@@ -246,5 +244,19 @@ mod tests {
         });
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(project.requests.len(), 1);
+    }
+
+    #[test]
+    fn notices_a_renamed_file() {
+        let root = std::env::temp_dir().join(format!("httpick-rename-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let (old, new) = (root.join("a.http"), root.join("b.http"));
+        fs::write(&old, "GET http://example.com/\n").unwrap();
+        let before = stamp(&root, std::slice::from_ref(&old));
+        // Renaming keeps the size and modification time.
+        fs::rename(&old, &new).unwrap();
+        let after = stamp(&root, &[new]);
+        fs::remove_dir_all(&root).unwrap();
+        assert!(before != after);
     }
 }
