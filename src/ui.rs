@@ -2640,6 +2640,7 @@ mod tests {
         shows("Added later");
         fs::write(test.folder.join("project").join(crate::env::FILE), "local: [").unwrap();
         shows("httpick.env.yaml:");
+        assert!(!test.ui.asks_first("local"));
         assert_eq!(test.ui.store.borrow().environment, "local");
     }
 
