@@ -1545,7 +1545,8 @@ impl Ui {
         };
         let environment = self.store.borrow().environment.clone();
         if !request.only_reads() && self.asks_first(&environment) {
-            let question = format!("{} {}", prepared.method, prepared.url);
+            let masked = prepared.masked_url.as_ref().filter(|_| self.hiding.get());
+            let question = format!("{} {}", prepared.method, masked.unwrap_or(&prepared.url));
             let confirmed = Confirmed::Send { id: entry.id, prepared, environment: environment.clone() };
             return self.confirm(&format!("Send this in {environment}?"), &question, confirmed);
         }
@@ -2872,6 +2873,31 @@ mod tests {
         test.press("enter y");
         test.answered();
         test.expect("201 Made");
+    }
+
+    #[test]
+    fn hides_secrets_in_the_question_before_sending() {
+        let test = start("confirm-secrets", 130);
+        let file = test.folder.join("project").join(crate::env::FILE);
+        let text = fs::read_to_string(&file).unwrap().replace("local:", "local:\n  confirm: true");
+        fs::write(file, text).unwrap();
+        let request = "### Secrets\n@api_token = made-up\nPOST {{domain}}/new?key={{api_token}}\n";
+        fs::write(test.folder.join("project/z.http"), request).unwrap();
+        let loaded =
+            || test.ui.entries.borrow().len() == 4 && test.ui.project.borrow().environments.asks_first("local");
+        assert!(test.app.wait_until(Duration::from_secs(10), loaded));
+        test.press("G enter");
+        test.expect("Send this in local?");
+        assert!(!test.screen().contains("made-up"), "{}", test.screen());
+        // The URL line and the Request tab behind, and the question.
+        assert_eq!(test.screen().matches("/new?key=••••••••").count(), 3, "{}", test.screen());
+        test.press("escape * enter");
+        assert_eq!(test.screen().matches("/new?key=made-up").count(), 3, "{}", test.screen());
+        test.press("escape * enter y");
+        test.answered();
+        // The Timing tab has the URL that curl was sent to.
+        test.press("4");
+        test.expect("/new?key=made-up");
     }
 
     #[test]

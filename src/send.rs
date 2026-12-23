@@ -90,6 +90,8 @@ impl Response {
 pub struct Prepared {
     pub method: String,
     pub url: String,
+    /// The URL with dots for its secrets, as the URL line shows it. `None` if it holds none.
+    pub masked_url: Option<String>,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     /// Whether a header or a variable in it is a secret.
@@ -270,9 +272,14 @@ pub fn prepare(request: &Request, folder: &Path, find: &dyn Fn(&str) -> Option<S
     }
     // One that names its cookies gets exactly those.
     let cookies = request.cookies && !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+    let url = self::fill(&request.url, find);
+    let (masked, secrets) = secret::mask(&url.text, url.secrets, true);
+    let masked_url = (!secrets.is_empty()).then_some(masked);
+    has_secrets.set(has_secrets.get() || masked_url.is_some());
     Ok(Prepared {
         method: request.method.clone(),
-        url: encode_url(&fill(&request.url)),
+        url: encode_url(&url.text),
+        masked_url,
         headers,
         body,
         has_secrets: has_secrets.get(),
