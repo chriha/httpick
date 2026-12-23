@@ -1,7 +1,7 @@
 //! The whole interface: requests on the left; the selected request, its response, or the editor on the right.
 
 use crate::curl;
-use crate::env::{Found, Source, Store};
+use crate::env::{Environments, Found, Source, Store};
 use crate::http::{self, Request};
 use crate::pipe;
 use crate::send::{self, Filled, Jar, PHASES, Response};
@@ -1443,12 +1443,20 @@ impl Ui {
             Err(message) => return self.fail(&entry, message),
         };
         let environment = self.store.borrow().environment.clone();
-        if !request.only_reads() && self.project.borrow().environments.asks_first(&environment) {
+        if !request.only_reads() && self.asks_first(&environment) {
             let question = format!("{} {}", prepared.method, prepared.url);
             let confirmed = Confirmed::Send { id: entry.id, prepared, environment: environment.clone() };
             return self.confirm(&format!("Send this in {environment}?"), &question, confirmed);
         }
         self.deliver(&entry, prepared, environment);
+    }
+
+    /// Whether to ask before changing something. An environment file that was never readable may hold a
+    /// `confirm: true`. After a good load, `load` keeps those values, so they are not the empty default.
+    fn asks_first(&self, environment: &str) -> bool {
+        let project = self.project.borrow();
+        project.unreadable && project.environments == Environments::default()
+            || project.environments.asks_first(environment)
     }
 
     fn deliver(self: &Rc<Self>, entry: &Rc<Entry>, prepared: send::Prepared, environment: String) {
@@ -1522,7 +1530,7 @@ impl Ui {
             self.show_request();
             return self.toast("Not sent, and no longer sends on its own: it is another request now");
         };
-        if !entry.request.only_reads() && self.project.borrow().environments.asks_first(&environment) {
+        if !entry.request.only_reads() && self.asks_first(&environment) {
             return self.toast(&format!("Not sent on its own: {environment} wants a confirmation"));
         }
         if self.obstacle(&entry).is_some() {
@@ -2057,7 +2065,7 @@ impl Ui {
 
     fn show_environment(&self) {
         let environment = self.store.borrow().environment.clone();
-        let asks_first = self.project.borrow().environments.asks_first(&environment);
+        let asks_first = self.asks_first(&environment);
         let color = if asks_first { self.theme.error } else { self.theme.foreground };
         self.environment_name.set_text(environment.fg(color).bold());
     }
@@ -2192,6 +2200,11 @@ mod tests {
     }
 
     fn start(name: &str, width: u16) -> Test {
+        start_with(name, width, "")
+    }
+
+    /// Like `start`, with `more` at the end of the environment file.
+    fn start_with(name: &str, width: u16, more: &str) -> Test {
         let folder = std::env::temp_dir().join(format!("httpick-ui-{name}-{}", std::process::id()));
         let root = folder.join("project");
         fs::create_dir_all(root.join("api")).unwrap();
@@ -2204,7 +2217,7 @@ mod tests {
         fs::write(root.join("other.http"), "### Create\nPOST {{domain}}/new\n\n{\"name\": \"{{name}}\"}\n").unwrap();
         fs::write(
             root.join(crate::env::FILE),
-            format!("shared:\n  horse_id: 7\nlocal:\n  domain: http://{host}\nstage:\n  domain: http://stage\n"),
+            format!("shared:\n  horse_id: 7\nlocal:\n  domain: http://{host}\nstage:\n  domain: http://stage\n{more}"),
         )
         .unwrap();
         let app = TestApp::with_options(width, 36, AppOptions::default().with_theme(theme::DARK));
@@ -2396,6 +2409,26 @@ mod tests {
         test.press("enter y");
         test.answered();
         test.expect("201 Made");
+    }
+
+    #[test]
+    fn asks_when_the_environments_were_never_readable() {
+        let test = start_with("broken", 130, "broken: [\n");
+        let file = test.folder.join("project/broken.http");
+        let host = send::tests::echo_server();
+        let write = |path: &str| fs::write(&file, format!("### Remove\nDELETE http://{host}/{path}\n")).unwrap();
+        write("new");
+        assert!(test.app.wait_until(Duration::from_secs(10), || test.app.render().text().contains("Remove")));
+        let id = test.ui.entries.borrow().iter().find(|entry| entry.request.name == "Remove").unwrap().id;
+        test.ui.select(Some(id));
+        test.press("enter");
+        test.expect("Send this in default?");
+        assert!(matches!(test.ui.run(), Run::Unsent));
+        test.press("escape a");
+        write("other");
+        let refused = || test.app.render().text().contains("Not sent on its own: default wants a confirmation");
+        assert!(test.app.wait_until(Duration::from_secs(10), refused), "{}", test.screen());
+        assert!(matches!(test.ui.run(), Run::Unsent));
     }
 
     #[test]
@@ -2607,6 +2640,7 @@ mod tests {
         shows("Added later");
         fs::write(test.folder.join("project").join(crate::env::FILE), "local: [").unwrap();
         shows("httpick.env.yaml:");
+        assert!(!test.ui.asks_first("local"));
         assert_eq!(test.ui.store.borrow().environment, "local");
     }
 
