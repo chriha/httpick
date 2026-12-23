@@ -155,7 +155,8 @@ Requests separated by `###`, names, headers, bodies, bodies from a file (`< ./bo
 `# @no-cookie-jar`, and `# @timeout`.
 
 `# @timeout` takes seconds (`10` or `10 s`), milliseconds (`500 ms`), or minutes (`2 m`), in whole numbers, with or
-without the space. Other values are ignored.
+without the space. With any other value the request has no time limit, and httpick says so: in the status line, and
+with `httpick run` on standard error.
 
 Not yet: scripts (`< {% %}` and `> {% %}` are skipped, and httpick says so), WebSocket, gRPC, and
 GraphQL requests.
