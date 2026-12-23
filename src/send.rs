@@ -5,7 +5,7 @@ use crate::env::Found;
 use crate::http::{Request, placeholders, reference};
 use crate::json;
 use crate::secret;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{Read, Write};
@@ -33,6 +33,8 @@ pub struct Response {
     pub address: String,
     /// The URL that answered, after redirects.
     pub url: String,
+    /// Where values of secret-named variables are in `url`.
+    pub url_secrets: Vec<Range<usize>>,
     pub redirects: u32,
 }
 
@@ -94,6 +96,8 @@ pub struct Prepared {
     pub body: Vec<u8>,
     /// Whether a header or a variable in it is a secret.
     pub has_secrets: bool,
+    /// The values of variables that are secret by name.
+    secrets: Vec<String>,
     follow_redirects: bool,
     insecure: bool,
     cookies: bool,
@@ -223,9 +227,12 @@ fn iso(seconds: u64) -> String {
 /// Fills in a request and reads the files its body names, relative to `folder`.
 pub fn prepare(request: &Request, folder: &Path, find: &dyn Fn(&str) -> Option<String>) -> Result<Prepared, String> {
     let has_secrets = Cell::new(false);
+    let secrets = RefCell::new(Vec::new());
     let fill = |text: &str| {
         let filled = fill(text, find);
-        has_secrets.set(has_secrets.get() || !secret::find(&filled.text, filled.secrets).is_empty());
+        let found = secret::find(&filled.text, filled.secrets);
+        has_secrets.set(has_secrets.get() || !found.is_empty());
+        secrets.borrow_mut().extend(found.into_iter().map(|range| filled.text[range].to_owned()));
         filled.text
     };
     let mut headers = Vec::new();
@@ -270,12 +277,14 @@ pub fn prepare(request: &Request, folder: &Path, find: &dyn Fn(&str) -> Option<S
     }
     // One that names its cookies gets exactly those.
     let cookies = request.cookies && !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("cookie"));
+    let url = encode_url(&fill(&request.url));
     Ok(Prepared {
         method: request.method.clone(),
-        url: encode_url(&fill(&request.url)),
+        url,
         headers,
         body,
         has_secrets: has_secrets.get(),
+        secrets: secrets.take(),
         follow_redirects: request.follow_redirects,
         insecure: request.insecure,
         cookies,
@@ -313,8 +322,13 @@ fn encode_url(url: &str) -> String {
     let url = if url.contains("://") { url.to_owned() } else { format!("http://{url}") };
     let host = url.find("://").map_or(0, |at| at + 3);
     let path = url[host..].find(['/', '?']).map_or(url.len(), |at| host + at);
-    let mut encoded = url[..path].to_owned();
-    for byte in url[path..].bytes() {
+    url[..path].to_owned() + &encode(&url[path..])
+}
+
+/// [`encode_url`] for what comes after the host.
+fn encode(text: &str) -> String {
+    let mut encoded = String::new();
+    for byte in text.bytes() {
         if byte <= b' ' || byte >= 0x7f || b"\"<>\\^`{|}".contains(&byte) {
             encoded += &format!("%{byte:02X}");
         } else {
@@ -486,6 +500,10 @@ pub fn send(prepared: &Prepared, jar: &Jar, cancel: &AtomicBool) -> Result<Respo
         response.body = fs::read(folder.0.join("body")).unwrap_or_default();
     }
     read_details(&written, &mut response);
+    // ponytail: found by their text, so one that a redirect encodes in another way shows.
+    for value in prepared.secrets.iter().flat_map(|value| [value.clone(), encode(value)]) {
+        response.url_secrets.extend(response.url.match_indices(&value).map(|(at, found)| at..at + found.len()));
+    }
     if prepared.cookies
         && let (Ok(cookies), Ok(mut jar)) = (fs::read_to_string(folder.0.join("cookies")), jar.lock())
     {
