@@ -19,7 +19,8 @@ Only the latest version gets fixes.
   `Authorization` (its scheme shows), `Proxy-Authorization`, `Cookie`, and `Set-Cookie`, and headers and variables with
   `token`, `secret`, `password`, `api-key`, or `api_key` in their name.
 - Not masked: response bodies, also when compared or run through a command, what is written out in a URL, a request
-  body, or a script, secrets with other names, and the URL in the question before sending.
+  body, or a script, secrets with other names, the URL in the question before sending, and, in the Timing tab, a secret
+  that a redirect puts into the URL encoded in another way than it was sent.
   Nor is anything in your editor or in the output of `httpick run`.
 - Copying always copies the real values, from masked text and as cURL. httpick says so when a copy holds credentials it
   knows by name.
