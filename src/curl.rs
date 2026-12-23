@@ -153,6 +153,15 @@ pub fn import(command: &str) -> Result<String, String> {
 fn words(command: &str) -> Result<Vec<String>, String> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
+    // Whether the next word is where a redirect goes to or comes from.
+    let mut target = false;
+    let mut end = |word: Option<String>, target: &mut bool| {
+        if let Some(word) = word
+            && !std::mem::take(target)
+        {
+            words.push(word);
+        }
+    };
     let mut chars = command.trim().chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -190,18 +199,22 @@ fn words(command: &str) -> Result<Vec<String>, String> {
                 chars.next();
                 escaped(&mut chars, word.get_or_insert_default())?;
             }
-            // Only the first command counts, and output that goes elsewhere is none of a request's business.
-            '|' | ';' | '>' | '<' | '&' | '\n' if word.is_none() => break,
-            '|' | ';' | '>' | '<' | '\n' => break,
-            // The `2` of `2>&1` belongs to the redirect.
-            '0'..='9' if word.is_none() && matches!(chars.clone().find(|c| !c.is_ascii_digit()), Some('>' | '<')) => {
-                break;
+            // Only the first command counts. Inside a word, `&` is kept for URLs pasted without quotes.
+            '&' if word.is_none() || target => break,
+            '|' | ';' | '\n' => break,
+            // Output that goes elsewhere is none of a request's business, but the command goes on after it.
+            '>' | '<' => {
+                end(word.take(), &mut target);
+                while chars.next_if(|c| matches!(c, '>' | '<' | '&' | '|')).is_some() {}
+                target = true;
             }
-            c if c.is_whitespace() => words.extend(word.take()),
+            // The `2` of `2>&1` belongs to the redirect.
+            '0'..='9' if word.is_none() && matches!(chars.clone().find(|c| !c.is_ascii_digit()), Some('>' | '<')) => {}
+            c if c.is_whitespace() => end(word.take(), &mut target),
             c => word.get_or_insert_default().push(c),
         }
     }
-    words.extend(word);
+    end(word, &mut target);
     Ok(words)
 }
 
@@ -274,6 +287,12 @@ mod tests {
             ("curl -I http://x/ | head", "HEAD http://x/\n"),
             ("curl http://x/ 2>/dev/null", "GET http://x/\n"),
             ("curl http://x/ 2>&1 | head", "GET http://x/\n"),
+            ("curl http://x/ >out -H 'A: b'", "GET http://x/\nA: b\n"),
+            ("curl 2>/dev/null http://x/", "GET http://x/\n"),
+            ("curl http://x/ 2>&1 -H 'A: b' >>\"the log\" | head -H 'C: d'", "GET http://x/\nA: b\n"),
+            ("curl <in http://x/ > out -H 'A: b'; curl http://y/", "GET http://x/\nA: b\n"),
+            ("curl http://x/ -H >out 'A: b' >|log 2>&1& curl http://y/", "GET http://x/\nA: b\n"),
+            ("curl http://x/ >out\ncurl http://y/", "GET http://x/\n"),
             // Quoted, or part of a longer word, digits are not the number of a stream.
             ("curl http://x/ -d '2'>out", "POST http://x/\nContent-Type: application/x-www-form-urlencoded\n\n2\n"),
             ("curl http://x/ -d a2>out", "POST http://x/\nContent-Type: application/x-www-form-urlencoded\n\na2\n"),
