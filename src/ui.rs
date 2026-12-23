@@ -20,6 +20,7 @@ use std::process::Command;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const SIDEBAR_WIDTH: u32 = 44;
@@ -270,6 +271,8 @@ pub struct Ui {
     added: RefCell<Option<String>>,
     /// Requests sent for others: each id with the one that waits for its response.
     waiting: RefCell<Vec<(u64, u64)>>,
+    /// The threads that send, to end them when quitting. The list alone forgets canceled and removed requests.
+    senders: RefCell<Vec<(Arc<AtomicBool>, JoinHandle<()>)>>,
     spinner: RefCell<Option<AnimationTick>>,
     frame: Cell<usize>,
     /// The project is not there yet, and the startup screen shows.
@@ -307,6 +310,20 @@ pub struct Ui {
     hints: Text,
     notice: Text,
     notice_width: Cell<usize>,
+}
+
+impl Drop for Ui {
+    /// Ends what is still being sent, and waits for it: only the sending thread removes its temporary folder.
+    fn drop(&mut self) {
+        let senders = self.senders.take();
+        for (cancel, _) in &senders {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        for (_, sender) in senders {
+            // One that panicked has cleaned up as well.
+            let _ = sender.join();
+        }
+    }
 }
 
 impl Ui {
@@ -348,6 +365,7 @@ impl Ui {
             jars: RefCell::default(),
             added: RefCell::default(),
             waiting: RefCell::default(),
+            senders: RefCell::default(),
             spinner: RefCell::default(),
             frame: Cell::new(0),
             loading: Cell::new(true),
@@ -1456,7 +1474,8 @@ impl Ui {
         self.set_run(entry, Run::Sending { since: Instant::now(), cancel: cancel.clone() });
         let (proxy, id) = (self.app.proxy(), entry.id);
         let jar = self.jars.borrow_mut().entry(environment.clone()).or_default().clone();
-        std::thread::spawn(move || {
+        let canceled = cancel.clone();
+        let sender = std::thread::spawn(move || {
             let result = send::send(&prepared, &jar, &cancel).map(|response| {
                 let text = response.text();
                 Arc::new(Answer { response, text, environment, at: Instant::now() })
@@ -1464,6 +1483,10 @@ impl Ui {
             // The app may be gone by now, and nobody waits for the answer then.
             let _ = proxy.send(Finished { id, cancel, result });
         });
+        let mut senders = self.senders.borrow_mut();
+        senders.retain(|(_, sender)| !sender.is_finished());
+        senders.push((canceled, sender));
+        drop(senders);
         let busy = self.editing.get() || self.overlay.borrow().is_some();
         if self.app.size().0 < NARROW && !busy {
             self.set_pane(Pane::Content);
@@ -2285,6 +2308,29 @@ mod tests {
         test.press("j enter escape");
         test.expect("Not sent yet");
         test.expect("Canceled");
+    }
+
+    #[test]
+    fn quitting_leaves_nothing_of_a_request_on_its_way() {
+        let test = start("quit", 130);
+        let file = test.folder.join("project/z.http");
+        let body = format!("quitting-{}", std::process::id());
+        fs::write(&file, format!("### Upload\nPOST {{{{domain}}}}/slow\n\n{body}\n")).unwrap();
+        assert!(test.app.wait_until(Duration::from_secs(10), || test.ui.entries.borrow().len() == 4));
+        test.press("G enter");
+        // Other tests send at the same time, so the body tells which folder is this one's.
+        let folder = || {
+            let mut folders = fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|entry| entry.path());
+            folders.find(|path| fs::read_to_string(path.join("request")).is_ok_and(|text| text.contains(&body)))
+        };
+        assert!(test.app.wait_until(Duration::from_secs(10), || folder().is_some()));
+        // Still on its way when its request is gone from the list.
+        fs::remove_file(file).unwrap();
+        assert!(test.app.wait_until(Duration::from_secs(10), || test.ui.entries.borrow().len() == 3));
+        test.press("q");
+        assert!(test.app.is_quitting());
+        drop(test);
+        assert_eq!(folder(), None);
     }
 
     #[test]
