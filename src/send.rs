@@ -4,6 +4,8 @@
 use crate::env::Found;
 use crate::http::{Request, placeholders, reference};
 use crate::json;
+use crate::secret;
+use std::cell::Cell;
 use std::fs;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{Read, Write};
@@ -90,6 +92,8 @@ pub struct Prepared {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// Whether a header or a variable in it is a secret.
+    pub has_secrets: bool,
     follow_redirects: bool,
     insecure: bool,
     cookies: bool,
@@ -106,6 +110,8 @@ pub type Jar = Mutex<String>;
 pub struct Filled {
     pub text: String,
     pub parts: Vec<Part>,
+    /// Where values of variables that are secret by name are in the filled text.
+    pub secrets: Vec<Range<usize>>,
 }
 
 /// One `{{name}}` that was looked at.
@@ -147,12 +153,17 @@ fn fill_nested(text: &str, find: &dyn Fn(&str) -> Option<String>, depth: u8) -> 
         filled.text += &text[at..source.start];
         let value = find(name).filter(|_| depth < 8).map(|value| match reference(name) {
             // A server must not get at variables by writing placeholders into its response.
-            Some(_) => Filled { text: value, parts: Vec::new() },
+            Some(_) => Filled { text: value, ..Filled::default() },
             None => fill_nested(&value, find, depth + 1),
         });
         let start = filled.text.len();
         let set = value.as_ref().is_some_and(|value| value.parts.iter().all(|part| part.set));
         filled.text += value.as_ref().map_or(&text[source.clone()], |value| &value.text);
+        if let Some(value) = value {
+            let whole = secret::in_variable(name).then_some(0..value.text.len());
+            let secrets = whole.into_iter().chain(value.secrets);
+            filled.secrets.extend(secrets.map(|range| start + range.start..start + range.end));
+        }
         filled.parts.push(Part { name: name.into(), range: start..filled.text.len(), source: source.clone(), set });
         at = source.end;
     }
@@ -211,7 +222,12 @@ fn iso(seconds: u64) -> String {
 
 /// Fills in a request and reads the files its body names, relative to `folder`.
 pub fn prepare(request: &Request, folder: &Path, find: &dyn Fn(&str) -> Option<String>) -> Result<Prepared, String> {
-    let fill = |text: &str| fill(text, find).text;
+    let has_secrets = Cell::new(false);
+    let fill = |text: &str| {
+        let filled = fill(text, find);
+        has_secrets.set(has_secrets.get() || !secret::find(&filled.text, filled.secrets).is_empty());
+        filled.text
+    };
     let mut headers = Vec::new();
     for (name, value) in &request.headers {
         let (name, mut value) = (fill(name), fill(value));
@@ -221,6 +237,8 @@ pub fn prepare(request: &Request, folder: &Path, find: &dyn Fn(&str) -> Option<S
         if [&name, &value].iter().any(|text| text.contains(['\r', '\n', '\0'])) {
             return Err(format!("The header {name} has a line break in it."));
         }
+        let hidden = secret::in_header(&name, &value).map(|start| start..value.len());
+        has_secrets.set(has_secrets.get() || !secret::find(&value, hidden.into_iter().collect()).is_empty());
         headers.push((name, value));
     }
     let kind = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("content-type"));
@@ -257,6 +275,7 @@ pub fn prepare(request: &Request, folder: &Path, find: &dyn Fn(&str) -> Option<S
         url: encode_url(&fill(&request.url)),
         headers,
         body,
+        has_secrets: has_secrets.get(),
         follow_redirects: request.follow_redirects,
         insecure: request.insecure,
         cookies,
@@ -792,6 +811,30 @@ pub mod tests {
         assert_eq!(filled.parts.iter().map(|part| part.set).collect::<Vec<_>>(), [true, false]);
         assert_eq!([0, 5, 15, 22].map(|at| filled.source_of(at)), [0, 2, 9, 16]);
         assert!(!fill("{{loop}}", &find).parts[0].set);
+    }
+
+    #[test]
+    fn knows_where_secrets_are() {
+        let find = |name: &str| match name {
+            "token" => Some("abc{{part}}".to_owned()),
+            "url" => Some("/x?key={{token}}".to_owned()),
+            "part" => Some("def".to_owned()),
+            "my_password" => Some("{{none}}".to_owned()),
+            _ => None,
+        };
+        let filled = fill("{{url}} {{part}} {{token}}", &find);
+        let secrets: Vec<_> = filled.secrets.iter().map(|range| &filled.text[range.clone()]).collect();
+        assert_eq!(secrets, ["abcdef", "abcdef"]);
+
+        let has_secrets =
+            |text: &str| prepare(&parse("x.http", text).requests[0], Path::new("/"), &find).unwrap().has_secrets;
+        for text in ["GET http://a{{url}}", "GET a\nCookie: b=c", "POST a\nX: y\n\n{{token}}"] {
+            assert!(has_secrets(text), "{text}");
+        }
+        for text in ["GET http://a/{{part}}?token=b", "GET a\nCookie:", "GET a\nAuthorization: Bearer {{my_password}}"]
+        {
+            assert!(!has_secrets(text), "{text}");
+        }
     }
 
     #[test]

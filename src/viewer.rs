@@ -1,5 +1,6 @@
 //! Read-only text with a Vim-style cursor: motions, visual selection, yank, and search.
 
+use crate::secret::{self, Secret};
 use opentui::native::CursorStyle;
 use opentui::prelude::*;
 use opentui::syntax::SyntaxTheme;
@@ -21,7 +22,8 @@ enum Visual {
 pub enum Outcome {
     Unused,
     Used,
-    Copy(String),
+    /// The text, and whether it holds secrets.
+    Copy(String, bool),
 }
 
 pub struct Viewer {
@@ -30,6 +32,7 @@ pub struct Viewer {
     theme: Theme,
     text: RefCell<String>,
     marks: RefCell<Vec<(Range<usize>, Style)>>,
+    secrets: RefCell<Vec<Secret>>,
     visual: Cell<Visual>,
     query: RefCell<String>,
     /// Where the cursor was when the search began. Typing on searches from here again.
@@ -57,6 +60,7 @@ impl Viewer {
             theme,
             text: RefCell::default(),
             marks: RefCell::default(),
+            secrets: RefCell::default(),
             visual: Cell::new(Visual::Off),
             query: RefCell::default(),
             origin: Cell::new(0),
@@ -73,6 +77,19 @@ impl Viewer {
         marks: Vec<(Range<usize>, Style)>,
         first_line: Option<usize>,
     ) {
+        self.show_masked(text, Vec::new(), filetype, marks, first_line);
+    }
+
+    /// Like `show`, for a text with secrets in it. The cursor and copies are about what is behind their dots.
+    pub fn show_masked(
+        &self,
+        text: String,
+        secrets: Vec<Secret>,
+        filetype: Option<&str>,
+        marks: Vec<(Range<usize>, Style)>,
+        first_line: Option<usize>,
+    ) {
+        *self.secrets.borrow_mut() = secrets;
         self.view.show_line_numbers(first_line.is_some()).offset(first_line.unwrap_or(1) as i64 - 1);
         *self.marks.borrow_mut() = marks;
         if *self.text.borrow() != text {
@@ -101,12 +118,18 @@ impl Viewer {
         self.area.focusable(focusable);
     }
 
-    /// The cursor's line, and the byte within that line.
+    /// The cursor's line, and the byte within that line of the real text. Within dots, that is where their secret starts.
     pub fn cursor(&self) -> (usize, usize) {
         let at = self.at();
         let text = self.text.borrow();
         let start = line_start(&text, at);
-        (text[..start].matches('\n').count(), at - start)
+        let real = |at| secret::real_place(&self.secrets.borrow(), at);
+        (text[..start].matches('\n').count(), real(at) - real(start))
+    }
+
+    pub fn go_to_line(&self, line: usize) {
+        let start = self.text.borrow().match_indices('\n').nth(line.wrapping_sub(1)).map_or(0, |(at, _)| at + 1);
+        self.go(start);
     }
 
     pub fn is_selecting(&self) -> bool {
@@ -194,6 +217,27 @@ impl Viewer {
         }
     }
 
+    /// What is selected if a secret is in it: as it shows, and with the secret instead of its dots.
+    pub fn selected_secret(&self) -> Option<(String, String)> {
+        let range = self.selected_by_mouse()?;
+        let text = self.text.borrow();
+        let (real, has_secrets) = secret::reveal(&text, &self.secrets.borrow(), range.clone());
+        has_secrets.then(|| (text[range].to_owned(), real))
+    }
+
+    /// Where the selection is, if there are secrets to look for in it.
+    fn selected_by_mouse(&self) -> Option<Range<usize>> {
+        if self.secrets.borrow().is_empty() {
+            return None;
+        }
+        let (start, end) = self.area.view().selection().ok().flatten()?;
+        let byte = |cell| self.area.buffer().cell_offset_to_byte_index(cell).ok();
+        let range = byte(start)?..byte(end)?;
+        // The editor counts `\r\n` as one byte, so in a text with some it can be another place.
+        let is_there = self.text.borrow().get(range.clone()).is_some_and(|text| text == self.area.selected_text());
+        is_there.then_some(range).filter(|range| !range.is_empty())
+    }
+
     fn select(&self) {
         if let Some(range) = self.selection() {
             let colors = SelectionColors { fg: Some(self.theme.selection_fg), bg: Some(self.theme.selection_bg) };
@@ -258,17 +302,22 @@ impl Viewer {
             KeyCode::Char('y') => {
                 let text = self.text.borrow();
                 // What the mouse selected counts too.
-                let copied = match self.selection() {
-                    Some(range) => text[range].to_owned(),
-                    None if !self.area.selected_text().is_empty() => self.area.selected_text(),
-                    None => text[line_start(&text, at)..line_end(&text, at)].to_owned(),
+                let reveal = |range| secret::reveal(&text, &self.secrets.borrow(), range);
+                let (copied, has_secrets) = match self.selection().or_else(|| self.selected_by_mouse()) {
+                    Some(range) => reveal(range),
+                    None if !self.area.selected_text().is_empty() => (self.area.selected_text(), false),
+                    None => reveal(line_start(&text, at)..line_end(&text, at)),
                 };
                 drop(text);
                 self.visual.set(Visual::Off);
                 self.go(at);
-                return Outcome::Copy(copied);
+                return Outcome::Copy(copied, has_secrets);
             }
-            KeyCode::Char('Y') => return Outcome::Copy(self.text.borrow().clone()),
+            KeyCode::Char('Y') => {
+                let text = self.text.borrow();
+                let (copied, has_secrets) = secret::reveal(&text, &self.secrets.borrow(), 0..text.len());
+                return Outcome::Copy(copied, has_secrets);
+            }
             _ => return Outcome::Unused,
         }
         self.select();

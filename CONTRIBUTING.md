@@ -31,6 +31,7 @@ Never commit real tokens, hostnames, or customer data, not even in tests. Use `e
 | `src/json.rs` | Picks values out of JSON responses |
 | `src/env.rs` | Reads `httpick.env.yaml`, stores changed values, `httpick init` |
 | `src/watch.rs` | Finds files and notices changes |
+| `src/secret.rs` | Knows secrets by name, puts dots in their place |
 | `src/send.rs` | Fills in variables, sends through curl |
 | `src/pipe.rs` | Runs responses through shell commands |
 | `src/run.rs` | `httpick run` |

@@ -4,6 +4,7 @@ mod http;
 mod json;
 mod pipe;
 mod run;
+mod secret;
 mod send;
 mod theme;
 mod ui;

@@ -4,6 +4,7 @@ use crate::curl;
 use crate::env::{Environments, Found, Source, Store};
 use crate::http::{self, Request};
 use crate::pipe;
+use crate::secret::{self, Secret};
 use crate::send::{self, Filled, Jar, PHASES, Response};
 use crate::theme::{method_color, status_color};
 use crate::viewer::{Outcome, Viewer};
@@ -48,6 +49,7 @@ const KEYS: &[(&str, &str)] = &[
     ("S", "Save the response to a file"),
     ("d", "Compare the response with the one before it"),
     ("c", "Copy the request as cURL"),
+    ("*", "Show or hide secrets"),
     ("z", "Hide or show the requests"),
     ("q", "Quit"),
     ("", ""),
@@ -202,6 +204,23 @@ enum AfterSaving {
 struct Field {
     name: String,
     input: Input,
+    /// Shows in place of a secret while the field does not have the focus.
+    dots: Option<Text>,
+}
+
+impl Field {
+    fn show(&self, focused: bool) {
+        if let Some(dots) = &self.dots {
+            let hide = !focused && !self.input.value().is_empty();
+            dots.visible(hide);
+            self.input.visible(!hide);
+        }
+    }
+
+    fn focus(&self) {
+        self.show(true);
+        self.input.focus();
+    }
 }
 
 struct Strip {
@@ -251,6 +270,8 @@ pub struct Ui {
     selected: Cell<Option<u64>>,
     /// The request as the Request tab shows it, line by line, to find the cursor's place in the file.
     filled: RefCell<Vec<Filled>>,
+    /// Dots show in place of secrets.
+    hiding: Cell<bool>,
     tab: Cell<Tab>,
     /// How far the shown response is from the latest state of the request.
     back: Cell<usize>,
@@ -290,6 +311,7 @@ pub struct Ui {
     title: Text,
     location: Text,
     url: Text,
+    url_secrets: RefCell<Vec<Secret>>,
     status: Text,
     strip: Custom<Strip>,
     tabs: Vec<Text>,
@@ -310,6 +332,9 @@ pub struct Ui {
     hints: Text,
     notice: Text,
     notice_width: Cell<usize>,
+    /// Tests have no clipboard.
+    #[cfg(test)]
+    copied: RefCell<String>,
 }
 
 impl Drop for Ui {
@@ -352,6 +377,7 @@ impl Ui {
             rows: RefCell::default(),
             selected: Cell::new(None),
             filled: RefCell::default(),
+            hiding: Cell::new(true),
             tab: Cell::new(Tab::Body),
             back: Cell::new(0),
             comparing: Cell::new(false),
@@ -381,6 +407,7 @@ impl Ui {
             title: text("").grow(1.0),
             location: text("").fg(theme.muted),
             url: Text::new(app, "").wrap(WrapMode::Char).selectable(true),
+            url_secrets: RefCell::default(),
             status: text("").grow(1.0),
             strip: Custom::new(app, Strip { phases: None, theme }).height(1),
             tabs,
@@ -400,6 +427,8 @@ impl Ui {
             hints: text("").fg(theme.muted).grow(1.0),
             notice: text("").fg(theme.muted).shrink(0.0),
             notice_width: Cell::new(0),
+            #[cfg(test)]
+            copied: RefCell::default(),
         });
         ui.lay_out();
         ui.connect();
@@ -506,6 +535,14 @@ impl Ui {
         });
         let ui = self.clone();
         self.app.on_paste(move |_, text| ui.paste(text));
+        let ui = self.clone();
+        self.app.on_selection(move |cx, text| {
+            // It gets copied on its own, but with the dots, and without a word about secrets.
+            if let Some(real) = ui.reveal_selected(text) {
+                cx.prevent_default();
+                ui.copy(&real, "Copied", true);
+            }
+        });
         let ui = self.clone();
         self.app.on_resize(move |_, _, _| ui.arrange());
         let ui = self.clone();
@@ -864,6 +901,7 @@ impl Ui {
             KeyCode::Char('s') => self.set_variables(None, AfterSaving::Stay),
             KeyCode::Char('E') => self.pick_environment(),
             KeyCode::Char('c') => self.copy_curl(),
+            KeyCode::Char('*') => self.toggle_secrets(),
             KeyCode::Char('C') => self.forget_cookies(),
             KeyCode::Char('a') => self.toggle_resending(),
             KeyCode::Char('<') => self.step_answer(true),
@@ -885,7 +923,7 @@ impl Ui {
             }
             _ if content => {
                 match self.viewer.key(key) {
-                    Outcome::Copy(text) => self.copy(&text, "Copied"),
+                    Outcome::Copy(text, has_secrets) => self.copy(&text, "Copied", has_secrets),
                     Outcome::Used => self.show_search(),
                     Outcome::Unused => {}
                 }
@@ -1090,22 +1128,36 @@ impl Ui {
                 format!("{}:{}", request.file, request.first_line).fg(theme.muted),
             ]);
             let url = self.fill(request, &request.url);
+            let (text, secrets) = secret::mask(&url.text, url.secrets, self.hiding.get());
             let mut spans = Vec::new();
             let mut at = 0;
             for part in url.parts.iter().filter(|part| !is_known(part)) {
-                spans.push(url.text[at..part.range.start].fg(theme.muted));
-                spans.push(url.text[part.range.clone()].fg(theme.error).bold());
-                at = part.range.end;
+                let range = secret::shown_range(&secrets, &part.range);
+                spans.push(text[at..range.start].fg(theme.muted));
+                spans.push(text[range.clone()].fg(theme.error).bold());
+                at = range.end;
             }
-            spans.push(url.text[at..].fg(theme.muted));
+            spans.push(text[at..].fg(theme.muted));
             self.url.set_text(spans);
+            *self.url_secrets.borrow_mut() = secrets;
         } else {
+            self.url_secrets.take();
             for text in [&self.title, &self.location, &self.url] {
                 text.set_text("");
             }
         }
         self.show_status();
         self.show_content();
+    }
+
+    fn toggle_secrets(self: &Rc<Self>) {
+        self.hiding.set(!self.hiding.get());
+        let before = self.viewer.cursor();
+        self.show_request();
+        if self.viewer.cursor() != before {
+            self.viewer.go_to_line(before.0);
+        }
+        self.toast(if self.hiding.get() { "Secrets are hidden" } else { "Secrets show until you press * again" });
     }
 
     fn show_status(&self) {
@@ -1247,9 +1299,13 @@ impl Ui {
                 let mut content = Marked::default();
                 for (name, value) in &shown.response.headers {
                     content.push(&format!("{name}: "), Some(Style::new().fg(theme.focus)));
+                    if let Some(start) = secret::in_header(name, value) {
+                        let at = content.text.len();
+                        content.secrets.push(at + start..at + value.len());
+                    }
                     content.push(&format!("{value}\n"), None);
                 }
-                self.viewer.show(content.text, None, content.marks, Some(1));
+                self.show_marked(content, 1);
             }
             (Tab::Timing, Run::Done(shown)) => self.show_timing(&shown.response),
         }
@@ -1269,8 +1325,18 @@ impl Ui {
             let in_body = request.body.contains(&index);
             // Scripts and comments are not sent, so nothing is filled in there.
             let sent = in_body || index < request.body.start && !line.trim_start().starts_with(['#', '/', '<', '@']);
-            let line = if sent { self.fill(request, line) } else { Filled { text: line.clone(), parts: Vec::new() } };
+            let line = if sent { self.fill(request, line) } else { Filled { text: line.clone(), ..Filled::default() } };
             let start = content.text.len();
+            content.secrets.extend(line.secrets.iter().map(|range| start + range.start..start + range.end));
+            // Not the URL, where what is written out stays.
+            let is_header = || {
+                let header = request.lines[index].split_once(':').map(|(name, value)| (name.trim(), value.trim()));
+                request.headers.iter().any(|(name, value)| Some((name.as_str(), value.as_str())) == header)
+            };
+            if !in_body && (!sent || is_header()) {
+                let secret = secret::in_line(&line.text).map(|at| start + at..start + line.text.len());
+                content.secrets.extend(secret);
+            }
             if index == request.body.start {
                 body.start = start;
             }
@@ -1305,7 +1371,15 @@ impl Ui {
         }
         content.marks.extend(variables);
         *self.filled.borrow_mut() = filled;
-        self.viewer.show(content.text, None, content.marks, Some(request.first_line));
+        self.show_marked(content, request.first_line);
+    }
+
+    fn show_marked(&self, mut content: Marked, first_line: usize) {
+        let (text, secrets) = secret::mask(&content.text, content.secrets, self.hiding.get());
+        for (range, _) in &mut content.marks {
+            *range = secret::shown_range(&secrets, range);
+        }
+        self.viewer.show_masked(text, secrets, None, content.marks, Some(first_line));
     }
 
     fn show_changes(&self, changes: &str) {
@@ -1700,14 +1774,54 @@ impl Ui {
 
     // Copying.
 
-    fn copy(self: &Rc<Self>, text: &str, message: &str) {
-        self.toast(if self.app.copy_to_clipboard(text) { message } else { "Could not copy" });
+    fn copy(self: &Rc<Self>, text: &str, message: &str, has_secrets: bool) {
+        if !self.to_clipboard(text) {
+            return self.toast("Could not copy");
+        }
+        self.toast(&format!("{message}{}", if has_secrets { ", with credentials" } else { "" }));
+    }
+
+    #[cfg(not(test))]
+    fn to_clipboard(&self, text: &str) -> bool {
+        self.app.copy_to_clipboard(text)
+    }
+
+    #[cfg(test)]
+    fn to_clipboard(&self, text: &str) -> bool {
+        self.copied.replace(text.into());
+        true
+    }
+
+    /// What the mouse selected, with the secrets instead of their dots. `None` if there are no secrets in it.
+    fn reveal_selected(&self, selected: &str) -> Option<String> {
+        let mut real = None;
+        let part = self.url.selected_text();
+        if !part.is_empty() {
+            let (shown, secrets) = (self.url.text(), self.url_secrets.borrow());
+            // The URL does not tell where the selection is. If it could be several places, all of it is copied.
+            let places = shown.char_indices().filter(|(at, _)| shown[*at..].starts_with(&part));
+            let mut found: Vec<_> =
+                places.map(|(at, _)| secret::reveal(&shown, &secrets, at..at + part.len())).collect();
+            if found.iter().any(|(_, has_secrets)| *has_secrets) {
+                found.dedup_by(|a, b| a.0 == b.0);
+                let (all, _) = secret::reveal(&shown, &secrets, 0..shown.len());
+                real = Some(selected.replacen(&part, if let [(one, _)] = &found[..] { one } else { &all }, 1));
+            }
+        }
+        // The last, as the viewer may also have an older selection of its own, which is not in the text.
+        if let Some((shown, secret)) = self.viewer.selected_secret() {
+            let text = real.as_deref().unwrap_or(selected);
+            if text.contains(&shown) {
+                real = Some(text.replacen(&shown, &secret, 1));
+            }
+        }
+        real
     }
 
     fn copy_body(self: &Rc<Self>) {
         match self.run() {
             Run::Done(shown) if shown.text.as_ref().is_some_and(|text| !text.is_empty()) => {
-                self.copy(shown.text.as_deref().unwrap_or_default(), "Copied the response body");
+                self.copy(shown.text.as_deref().unwrap_or_default(), "Copied the response body", false);
             }
             _ => self.toast("There is no response body to copy"),
         }
@@ -1716,7 +1830,7 @@ impl Ui {
     fn copy_curl(self: &Rc<Self>) {
         let Some(entry) = self.entry() else { return };
         match self.prepare(&entry.request) {
-            Ok(prepared) => self.copy(&prepared.curl(), "Copied as cURL"),
+            Ok(prepared) => self.copy(&prepared.curl(), "Copied as cURL", prepared.has_secrets),
             Err(message) => self.toast(&message),
         }
     }
@@ -1783,12 +1897,17 @@ impl Ui {
     fn edit(self: &Rc<Self>) {
         let Some(entry) = self.entry() else { return };
         let request = &entry.request;
-        let (mut line, mut column) = (0, 0);
-        if self.pane.get() == Pane::Content && self.shown_tab() == Tab::Request {
-            (line, column) = self.viewer.cursor();
-            column = self.filled.borrow().get(line).map_or(0, |filled| filled.source_of(column));
-        }
+        let (line, column) = self.place_in_request();
         self.open_editor(&Path::new(".").join(&request.file), request.first_line + line, column + 1);
+    }
+
+    /// The line and the byte in it that the cursor is on, as the request is in the file.
+    fn place_in_request(&self) -> (usize, usize) {
+        if self.pane.get() != Pane::Content || self.shown_tab() != Tab::Request {
+            return (0, 0);
+        }
+        let (line, column) = self.viewer.cursor();
+        (line, self.filled.borrow().get(line).map_or(0, |filled| filled.source_of(column)))
     }
 
     fn open_editor(self: &Rc<Self>, path: &Path, line: usize, column: usize) {
@@ -1865,8 +1984,30 @@ impl Ui {
             input.set_value(found.map(|found| found.value).unwrap_or_default());
             let label = Text::new(app, &name).wrap(WrapMode::None).truncate(true).width(width).shrink(0.0);
             let source = Text::new(app, source).width(15).align(Alignment::Right).shrink(0.0);
-            rows.add(&View::new(app).row().shrink(0.0).child(&label).child(&input).child(&source));
-            fields.push(Field { name, input });
+            let row = View::new(app).row().shrink(0.0).child(&label).child(&input);
+            let dots = (self.hiding.get() && secret::in_variable(&name)).then(|| {
+                let dots = Text::new(app, secret::DOTS).selectable(false).grow(1.0).mouse_pointer(MousePointer::TEXT);
+                let (ui, at) = (self.clone(), fields.len());
+                dots.on_click(move |_, _| {
+                    if let Some(Overlay::Variables(_, fields, _)) = &*ui.overlay.borrow() {
+                        fields[at].focus();
+                    }
+                });
+                row.add(&dots);
+                let ui = self.clone();
+                input.on_focus(move |_, focused| {
+                    if let Some(Overlay::Variables(_, fields, _)) = &*ui.overlay.borrow()
+                        && let Some(field) = fields.get(at)
+                    {
+                        field.show(focused);
+                    }
+                });
+                dots
+            });
+            rows.add(&row.child(&source));
+            let field = Field { name, input, dots };
+            field.show(false);
+            fields.push(field);
         }
         let action = if after == AfterSaving::Send { " Save and send   " } else { " Save   " };
         let key = |key: &'static str| key.fg(theme.foreground);
@@ -1887,7 +2028,7 @@ impl Ui {
         let title = format!("Variables in {}", self.store.borrow().environment);
         let view = self.overlay_view(&title, 92, &rows);
         let focus = fields.iter().position(|field| Some(&field.name) == start.as_ref()).unwrap_or(0);
-        fields[focus].input.focus();
+        fields[focus].focus();
         *self.overlay.borrow_mut() = Some(Overlay::Variables(view, fields, after));
     }
 
@@ -1909,7 +2050,8 @@ impl Ui {
         };
         for (name, value) in changes {
             let found = self.find(request, &name);
-            if found.as_ref().is_some_and(|found| found.value == value) {
+            // A field has no line breaks. A value must not lose them unless it is changed.
+            if found.as_ref().is_some_and(|found| found.value.replace(['\n', '\r'], "") == value) {
                 continue;
             }
             let original = self.original(request, &name).map(|found| found.value);
@@ -1965,7 +2107,7 @@ impl Ui {
                 let at = fields.iter().position(|field| field.input.is_focused()).unwrap_or(0);
                 if move_by != 0 {
                     let to = (at as isize + move_by).rem_euclid(fields.len() as isize) as usize;
-                    fields[to].input.focus();
+                    fields[to].focus();
                     return true;
                 }
                 if key.matches("ctrl+r") {
@@ -2142,6 +2284,8 @@ impl Ui {
 struct Marked {
     text: String,
     marks: Vec<(Range<usize>, Style)>,
+    /// Where secrets are, to put dots there.
+    secrets: Vec<Range<usize>>,
 }
 
 impl Marked {
@@ -2356,6 +2500,236 @@ mod tests {
         test.answered();
         test.expect("200 OK");
         test.expect(warning);
+    }
+
+    /// Adds a request with made-up secrets and selects it.
+    fn start_with_secrets(name: &str) -> Test {
+        let test = start(name, 130);
+        let text = "### Secrets\n@api_token = made-up\n@plain = harmless\n@base = {{domain}}/new?key={{api_token}}\n\
+            # X-Api-Key: old-one\nPOST {{base}}&q={{plain}}&token=literal\nAuthorization: Bearer x://y {{plain}}\n\
+            Cookie: id={{plain}}\nX-Secret: {{missing}}\nX-Url: {{plain}}\n\n{\"a\": \"{{API_TOKEN}}{{api_token}}\", \"token\": \"body\"}\n";
+        fs::write(test.folder.join("project/z.http"), text).unwrap();
+        assert!(test.app.wait_until(Duration::from_secs(10), || test.ui.entries.borrow().len() == 4));
+        test.press("G");
+        test
+    }
+
+    #[test]
+    fn hides_secrets_until_told_to_show_them() {
+        let test = start_with_secrets("secrets");
+        let masked = [
+            "/new?key=••••••••&q=harmless&token=literal",
+            "@api_token = ••••••••",
+            "# X-Api-Key: ••••••••",
+            "Authorization: Bearer ••••••••",
+            "Cookie: ••••••••",
+            "X-Secret: {{missing}}",
+            "X-Url: harmless",
+            "{\"a\": \"{{API_TOKEN}}••••••••\", \"token\": \"body\"}",
+        ];
+        let secrets = ["made-up", "old-one", "x://y", "id="];
+        masked.iter().for_each(|text| test.expect(text));
+        let screen = test.screen();
+        assert!(!secrets.iter().any(|secret| screen.contains(secret)), "{screen}");
+        assert_eq!(screen.matches("/new?key=••••••••&q").count(), 2, "{screen}");
+
+        // From the list, then from the view.
+        test.press("*");
+        for shown in ["key=made-up&q", "@api_token = made-up", "# X-Api-Key: old-one", "Bearer x://y harmless"] {
+            test.expect(shown);
+        }
+        test.press("tab *");
+        masked.iter().for_each(|text| test.expect(text));
+        // In a text field it is just text.
+        test.press("/ *");
+        assert_eq!(test.ui.search.value(), "*");
+        test.press("escape escape / *");
+        assert_eq!(test.ui.filter.value(), "*");
+        assert!(!test.screen().contains("made-up"));
+    }
+
+    #[test]
+    fn hides_secrets_in_response_headers() {
+        let test = start("set-cookie", 130);
+        fs::write(test.folder.join("project/z.http"), "### in\nGET {{domain}}/login\n").unwrap();
+        assert!(test.app.wait_until(Duration::from_secs(10), || test.ui.entries.borrow().len() == 4));
+        test.press("G enter");
+        test.answered();
+        test.press("2");
+        test.expect("Set-Cookie: ••••••••");
+        test.expect("Connection: close");
+        assert!(!test.screen().contains("session=abc"));
+        test.press("*");
+        test.expect("Set-Cookie: session=abc; HttpOnly");
+    }
+
+    #[test]
+    fn copies_and_sends_real_secrets() {
+        let test = start_with_secrets("copy-secrets");
+        let copied = || test.ui.copied.borrow().clone();
+        fs::write(test.folder.join("project/y.http"), "GET {{domain}}/json\n").unwrap();
+        assert!(test.app.wait_until(Duration::from_secs(10), || test.ui.entries.borrow().len() == 5));
+
+        // The request line: a harmless part, then a part of the dots with what follows.
+        test.press("3 j j j j w v l l y");
+        test.expect("Copied");
+        assert!(!test.screen().contains("with credentials"));
+        test.press("/");
+        test.app.type_text("•");
+        // From the third of eight dots to the `q`.
+        test.press("enter l l v l l l l l l l y");
+        assert_eq!(copied(), "made-up&q");
+        test.expect("Copied, with credentials");
+        test.press("escape y");
+        assert!(copied().starts_with("POST http://") && copied().ends_with("key=made-up&q=harmless&token=literal"));
+        test.press("Y");
+        assert_eq!(copied(), {
+            let filled = test.ui.filled.borrow();
+            filled.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n")
+        });
+        assert!(copied().contains("Bearer x://y harmless") && !copied().contains('•'));
+
+        // The mouse copies on its own. Cells of the URL line, then of the same dots in the view.
+        let drag = |line: &str| {
+            let screen = test.screen();
+            let (row, text) = screen.lines().enumerate().find(|(_, text)| text.contains(line)).unwrap();
+            let at = text[..text.find("••").unwrap()].chars().count() as u16;
+            test.app.drag((at - 1, row as u16), (at + 3, row as u16));
+            (at, row as u16)
+        };
+        for line in ["  http://", "POST http://"] {
+            test.ui.copied.take();
+            let (at, row) = drag(line);
+            assert!(copied().contains("made-up") && !copied().contains('•'), "{line}: {}", copied());
+            // It says so as well when they show.
+            test.press("* tab shift+tab");
+            test.ui.toast("Something else");
+            test.app.drag((at, row), (at + 3, row));
+            test.expect("Copied, with credentials");
+            test.press("*");
+        }
+
+        test.press("c");
+        test.expect("Copied as cURL, with credentials");
+        assert!(copied().contains("key=made-up") && copied().contains("-H 'Cookie: id=harmless'"), "{}", copied());
+
+        // It is sent as it is copied. The answer is what the server got.
+        let missing =
+            |missing| fs::read_to_string(test.folder.join("project/z.http")).unwrap().replace(missing, "plain");
+        fs::write(test.folder.join("project/z.http"), missing("API_TOKEN").replace("{{missing}}", "x")).unwrap();
+        assert!(test.app.wait_until(Duration::from_secs(10), || test.ui.obstacle(&test.ui.entry().unwrap()).is_none()));
+        test.press("enter");
+        test.answered();
+        for sent in ["key=made-up", "Bearer x://y harmless", "{\"a\": \"harmlessmade-up\", \"token\": \"body\"}"] {
+            test.expect(sent);
+        }
+
+        test.ui.select(test.ui.entries.borrow().iter().find(|entry| entry.request.file == "y.http").map(|it| it.id));
+        test.press("c");
+        test.expect("Copied as cURL");
+        assert!(!test.screen().contains("with credentials"));
+    }
+
+    #[test]
+    fn copies_the_secret_the_mouse_selected_not_an_older_selection() {
+        let test = start_with_secrets("older-selection");
+        // All of the dots in `# X-Api-Key: ••••••••`.
+        test.press("3 j j j w w w w w w w v l l l l l l l y");
+        assert_eq!(*test.ui.copied.borrow(), "old-one");
+        test.press("v l l l l l l l");
+        let screen = test.screen();
+        let (row, line) = screen.lines().enumerate().find(|(_, line)| line.contains("  http://")).unwrap();
+        let at = line[..line.find('•').unwrap()].chars().count() as u16;
+        test.app.drag((at, row as u16), (at + 7, row as u16));
+        assert_eq!(*test.ui.copied.borrow(), "made-up");
+    }
+
+    #[test]
+    fn copies_what_the_mouse_selects_after_windows_line_ends() {
+        let test = start("windows", 130);
+        let body = "a\r\nb\r\nüüü";
+        let answer = Answer {
+            response: Response { status: 200, body: body.into(), ..Response::default() },
+            text: Some(body.into()),
+            environment: "local".into(),
+            at: Instant::now(),
+        };
+        test.ui.set_run(&test.ui.entry().unwrap(), Run::Done(Arc::new(answer)));
+        test.press("1");
+        let screen = test.screen();
+        let (row, line) = screen.lines().enumerate().find(|(_, line)| line.contains("üüü")).unwrap();
+        let at = line[..line.find('ü').unwrap()].chars().count() as u16;
+        test.app.drag((at, row as u16), (at + 3, row as u16));
+        test.press("y");
+        assert_eq!(*test.ui.copied.borrow(), "üüü");
+    }
+
+    #[test]
+    fn finds_its_place_after_hidden_secrets() {
+        let test = start_with_secrets("place");
+        let entry = test.ui.entry().unwrap();
+        let (at, post) = entry.request.lines.iter().enumerate().find(|(_, line)| line.starts_with("POST")).unwrap();
+        test.press("3");
+        // Within the dots, and after them in the same line.
+        for (search, source) in [("•", "{{base}}"), ("&token", "&token"), ("harmless&", "{{plain}}")] {
+            test.ui.viewer.go_to_line(at);
+            test.ui.viewer.start_search();
+            test.ui.viewer.search(search);
+            assert_eq!(test.ui.place_in_request(), (at, post.find(source).unwrap()), "{search}");
+        }
+        assert_eq!(test.ui.variable_under_cursor().as_deref(), Some("plain"));
+        // Hiding keeps the line.
+        test.press("*");
+        assert_eq!(test.ui.viewer.cursor().0, at);
+    }
+
+    #[test]
+    fn hides_secrets_in_the_variables_dialog() {
+        let test = start_with_secrets("dialog");
+        let row = |name: &str| {
+            let screen = test.screen();
+            screen.lines().find(|line| line.contains(&format!("│  {name} "))).unwrap().to_owned()
+        };
+        test.press("s");
+        // In the order of the request: base, domain, api_token, plain.
+        assert!(row("api_token").contains("•••••••• "), "{}", test.screen());
+        assert!(row("plain").contains("harmless") && row("base").contains("key={{api_token}}"));
+        test.press("tab tab");
+        assert!(row("api_token").contains("made-up"));
+        test.press("tab");
+        assert!(row("api_token").contains("••••••••"));
+        test.press("shift+tab");
+        assert!(row("api_token").contains("made-up"));
+
+        let stored = || fs::read_to_string(test.folder.join("state/values.yaml")).unwrap_or_default();
+        test.press("tab enter");
+        assert!(!stored().contains("api_token") && !stored().contains('•'), "{}", stored());
+        let value = |name: &str| test.ui.find(&test.ui.entry().unwrap().request, name).unwrap().value;
+        assert_eq!(value("api_token"), "made-up");
+
+        // A click opens the field. Its value can be changed, with a `*` in it.
+        test.press("s");
+        let screen = test.screen();
+        let (y, line) = screen.lines().enumerate().find(|(_, line)| line.contains("│  api_token ")).unwrap();
+        test.app.click(line[..line.find('•').unwrap()].chars().count() as u16 + 1, y as u16);
+        assert!(row("api_token").contains("made-up"));
+        test.app.type_text("*2");
+        test.press("shift+tab enter");
+        assert_eq!(value("api_token"), "made-up*2");
+        assert!(stored().contains("made-up*2") && !stored().contains('•'), "{}", stored());
+
+        // A field has a single line, which is no change either.
+        let file = test.folder.join("project").join(crate::env::FILE);
+        let text = fs::read_to_string(&file).unwrap().replace("horse_id: 7", "horse_id: 7\n  missing: \"a\\nb\"");
+        fs::write(&file, text).unwrap();
+        let is_there = || test.ui.find(&test.ui.entry().unwrap().request, "missing").is_some();
+        assert!(test.app.wait_until(Duration::from_secs(10), is_there));
+        test.press("s enter");
+        assert_eq!(value("missing"), "a\nb");
+
+        // Without hiding, it is a field like any other.
+        test.press("* s");
+        assert!(row("api_token").contains("made-up*2"));
     }
 
     #[test]
