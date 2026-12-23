@@ -22,7 +22,9 @@ All code is in `src/`, one file per concern; `CONTRIBUTING.md` has the table. Te
 - The `opentui` version in `Cargo.toml` must match `VERSION` in `scripts/fetch-opentui.sh`.
 
 ## Git
-- Branches: `<type>/<id>-<slug>`; Conventional Commits; PRs closed with `Closes #<n>`. Agents open drafts and never merge or mark ready.
+- Commit subjects, PR titles and issue titles all follow Conventional Commits: `<type>: <what>`, with
+  `feat|fix|docs|style|refactor|perf|test|chore|ci`, at most 72 characters.
+- Branches: `<type>/<id>-<slug>`; PRs closed with `Closes #<n>`. Agents open drafts and never merge or mark ready.
 
 ## Agent workflow
 Ticket pipeline via the `harness` plugin: `/harness:ticket`, `/harness:work`, `/harness:review`, `/harness:work-on-comments`.

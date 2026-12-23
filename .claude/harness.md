@@ -28,6 +28,11 @@ max subject length: 72
 ticket id in commit subject: no
 Co-Authored-By: Claude <noreply@anthropic.com>
 
+## Ticket titles
+Ticket titles follow Conventional Commits too, like commit subjects and PR titles: `<type>: <what>` with one of the commit
+types above, e.g. `fix: keep cookies after a redirect`. This applies to every new issue, including `triage` and
+`agent-harness` ones. A bug is `fix:`, a feature `feat:`.
+
 ## Plan-first triggers
 - A change to the format of `.http` files or `httpick.env.yaml`: people's existing files must keep working.
 - An OpenTUI update, or any other dependency change.

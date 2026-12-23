@@ -32,7 +32,7 @@ release: $(OPENTUI)
 	cargo test --locked
 	perl -pi -e 's/^version = ".*"/version = "$(VERSION)"/' Cargo.toml
 	cargo update --workspace --offline
-	git diff --quiet || git commit -m "Release $(VERSION)" Cargo.toml Cargo.lock
+	git diff --quiet || git commit -m "chore: release $(VERSION)" Cargo.toml Cargo.lock
 	git tag -a "v$(VERSION)" -m "httpick $(VERSION)"
 	git push --atomic origin main "v$(VERSION)"
 

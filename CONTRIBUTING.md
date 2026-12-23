@@ -9,6 +9,9 @@ cargo run -- examples
 
 `make build-dev` puts your build into `~/.local/bin` as `httpick-dev`, to try it in other projects.
 
+Commit messages, pull request titles and issue titles follow
+[Conventional Commits](https://www.conventionalcommits.org), such as `fix: keep cookies after a redirect`.
+
 Before you open a pull request:
 
 ```sh

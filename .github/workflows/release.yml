@@ -72,5 +72,5 @@ jobs:
           git diff --cached --quiet && exit
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "httpick ${TAG#v}"
+          git commit -m "chore: update httpick to ${TAG#v}"
           git push
