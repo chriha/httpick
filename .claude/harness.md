@@ -46,7 +46,8 @@ types above, e.g. `fix: keep cookies after a redirect`. This applies to every ne
 - Tests sit in the `#[cfg(test)]` module of the file they cover. They start their own local server and need `curl` and `git`;
   never call an outside host.
 - **No `harness-red-check` here** (it exits 4 by design, which is not an `env/setup` failure): for a behaviour change, write the
-  test first, run it before the change, and paste the failing output into `## Tests`. Write `red-check: by hand` instead of an exit code.
+  test first and run it before and after the change. Paste both outputs, failing and passing, into `## Tests`, followed by this
+  line in place of an exit code (`harness-check-pr` accepts it): `red-check: by hand, red without the fix, green with it`
 
 ## Review triggers
 - Changes to how requests are sent or secrets are stored and shown (`src/send.rs`, `src/env.rs`).
