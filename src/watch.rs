@@ -5,6 +5,7 @@ use crate::http::{self, Request};
 use opentui::prelude::AppProxy;
 use std::collections::HashMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -89,23 +90,26 @@ fn read(root: &Path, files: &[PathBuf], report: &mut dyn FnMut(Progress)) -> Pro
         project.requests.extend(file.requests);
         project.variables.insert(name, file.variables);
     }
-    if let Ok(text) = fs::read_to_string(root.join(env::FILE)) {
-        match Environments::parse(&text) {
-            Ok(environments) => project.environments = environments,
-            Err(error) => {
-                project.problem = Some(format!("{}: {error}", env::FILE));
-                project.unreadable = true;
+    match fs::read_to_string(root.join(env::FILE)) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let found = find(root, &|name| env::JETBRAINS.contains(&name), &mut |folder, _| {
+                report(Progress::Environments { folder: relative(root, folder) });
+            });
+            if !found.is_empty() {
+                project.problem = Some("To use the values in http-client.env.json, run: httpick init".into());
             }
         }
-        if !project.unreadable && env::is_exposed(root) {
-            project.problem = Some(format!("Git does not ignore {}. Run: httpick init", env::FILE));
-        }
-    } else {
-        let found = find(root, &|name| env::JETBRAINS.contains(&name), &mut |folder, _| {
-            report(Progress::Environments { folder: relative(root, folder) });
-        });
-        if !found.is_empty() {
-            project.problem = Some("To use the values in http-client.env.json, run: httpick init".into());
+        read => {
+            match read.map_err(|error| error.to_string()).and_then(|text| Environments::parse(&text)) {
+                Ok(environments) => project.environments = environments,
+                Err(error) => {
+                    project.problem = Some(format!("{}: {error}", env::FILE));
+                    project.unreadable = true;
+                }
+            }
+            if !project.unreadable && env::is_exposed(root) {
+                project.problem = Some(format!("Git does not ignore {}. Run: httpick init", env::FILE));
+            }
         }
     }
     project
@@ -209,6 +213,18 @@ mod tests {
         let environments = |folder: &str| Progress::Environments { folder: folder.into() };
         let reading = Progress::Reading { file: "api/a.http".into(), at: 1, files: 1 };
         assert_eq!(reports, [searching(""), searching("api"), reading, environments(""), environments("api")]);
+    }
+
+    #[test]
+    fn reports_an_environment_file_that_cannot_be_read() {
+        let root = std::env::temp_dir().join(format!("httpick-encoding-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        // Latin-1, not UTF-8.
+        fs::write(root.join(env::FILE), b"# \xfcber\nprod:\n  confirm: true\n").unwrap();
+        let project = read(&root, &[], &mut |_| {});
+        fs::remove_dir_all(&root).unwrap();
+        assert!(project.unreadable);
+        assert!(project.problem.is_some_and(|problem| problem.starts_with("httpick.env.yaml: ")));
     }
 
     #[test]
