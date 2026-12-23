@@ -193,6 +193,10 @@ fn words(command: &str) -> Result<Vec<String>, String> {
             // Only the first command counts, and output that goes elsewhere is none of a request's business.
             '|' | ';' | '>' | '<' | '&' | '\n' if word.is_none() => break,
             '|' | ';' | '>' | '<' | '\n' => break,
+            // The `2` of `2>&1` belongs to the redirect.
+            '0'..='9' if word.is_none() && matches!(chars.clone().find(|c| !c.is_ascii_digit()), Some('>' | '<')) => {
+                break;
+            }
             c if c.is_whitespace() => words.extend(word.take()),
             c => word.get_or_insert_default().push(c),
         }
@@ -268,6 +272,11 @@ mod tests {
             ("curl example.com", "GET http://example.com\n"),
             ("curl -sSLXPUT \"http://x/\\\"a\" -k -m 2.5", "# @insecure\n# @timeout 3\nPUT http://x/\"a\n"),
             ("curl -I http://x/ | head", "HEAD http://x/\n"),
+            ("curl http://x/ 2>/dev/null", "GET http://x/\n"),
+            ("curl http://x/ 2>&1 | head", "GET http://x/\n"),
+            // Quoted, or part of a longer word, digits are not the number of a stream.
+            ("curl http://x/ -d '2'>out", "POST http://x/\nContent-Type: application/x-www-form-urlencoded\n\n2\n"),
+            ("curl http://x/ -d a2>out", "POST http://x/\nContent-Type: application/x-www-form-urlencoded\n\na2\n"),
             ("curl -u me:pw http://x/ -o out.txt", "GET http://x/\nAuthorization: Basic me:pw\n"),
             ("curl -u name http://x/", "GET http://x/\nAuthorization: Basic name:\n"),
             // A space in the name would read as JetBrains' `user password`, so this one is encoded here.
