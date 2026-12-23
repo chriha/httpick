@@ -585,7 +585,7 @@ impl Ui {
         });
         *self.entries.borrow_mut() = entries.collect();
         project.requests = requests;
-        if project.problem.is_some() && project.environments.names.is_empty() {
+        if project.unreadable {
             // Half-typed YAML. Work with the last good values until it can be read again.
             project.environments = self.project.take().environments;
         }
@@ -2313,6 +2313,22 @@ mod tests {
         // Nothing to act on yet.
         test.press("enter / E ?");
         test.expect("Loading file 2 of 5");
+    }
+
+    #[test]
+    fn takes_new_values_when_the_file_can_be_read() {
+        let test = start("warning", 130);
+        let root = test.folder.join("project");
+        std::process::Command::new("git").args(["init", "-q"]).current_dir(&root).status().unwrap();
+        // Git does not ignore the file, so it comes with a warning, and it names no environment.
+        fs::write(root.join(crate::env::FILE), "shared:\n  confirm: true\n").unwrap();
+        assert!(test.app.wait_until(Duration::from_secs(10), || test.ui.asks_first("default")));
+        assert!(test.ui.project.borrow().problem.is_some());
+        // Deleted, next to a JetBrains file, which comes with a hint.
+        fs::write(root.join(crate::env::JETBRAINS[0]), "{}").unwrap();
+        fs::remove_file(root.join(crate::env::FILE)).unwrap();
+        assert!(test.app.wait_until(Duration::from_secs(10), || !test.ui.asks_first("default")));
+        assert!(test.ui.project.borrow().problem.is_some());
     }
 
     #[test]
